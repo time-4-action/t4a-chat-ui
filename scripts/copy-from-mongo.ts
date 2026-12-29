@@ -270,6 +270,11 @@ const COPIES: { collection: string; table: string; key?: string[]; row: (r: Read
 
 class DryRun extends Error {}
 
+// Every savepoint holds a lock until the end, in a table that all databases on
+// the server share. So one per batch, and one per document only in a batch
+// that fails.
+const BATCH = 20;
+
 /** Why Postgres must not be made equal to MongoDB any more, if so. */
 async function inUse(tx: Tx): Promise<string | null> {
   const events = await tx<{ event: string; at: Date }[]>`SELECT event, at FROM data_move`;
@@ -298,6 +303,7 @@ async function main(): Promise<boolean> {
   const mongo = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 10_000 });
   const sql = connect(DATABASE_URL, 1);
   const problems: string[] = [];
+  let failedBatches = 0;
   const counts: { collection: string; documents: number; table: string; rows: number; written: number }[] = [];
 
   const copy = async (tx: Tx) => {
@@ -346,20 +352,22 @@ async function main(): Promise<boolean> {
         DELETE FROM ${tx(table)} WHERE jsonb_build_array(${tx(key)})
           NOT IN (SELECT jsonb_array_elements(${tx.json(right)}::jsonb))`;
 
-      for (const _id of toWrite) {
-        const doc = await source.findOne({ _id: _id as ObjectId });
-        if (!doc) {
-          documents--; // deleted a moment ago, the old app still runs
-          continue;
-        }
-        try {
+      const insert = async (sp: Tx, docs: Doc[]) => {
+        for (const doc of docs) {
           const values = read(doc);
-          await tx.savepoint(async (sp) => {
-            await sp`INSERT INTO ${sp(table)} ${sp(values as Doc as never)}`;
-            if (!(await find(sp, values))) throw new Error("Postgres did not store it as it is");
-          });
-        } catch (err) {
-          failed(doc, err);
+          await sp`INSERT INTO ${sp(table)} ${sp(values as Doc as never)}`;
+          if (!(await find(sp, values))) throw new Error("Postgres did not store it as it is");
+        }
+      };
+      for (let i = 0; i < toWrite.length; i += BATCH) {
+        const ids = toWrite.slice(i, i + BATCH) as ObjectId[];
+        const docs: Doc[] = await source.find({ _id: { $in: ids } }).sort({ _id: 1 }).toArray();
+        documents -= ids.length - docs.length; // deleted a moment ago, the old app still runs
+        try {
+          await tx.savepoint((sp) => insert(sp, docs));
+        } catch {
+          if (++failedBatches > 50) throw new Error("too many documents can't be stored");
+          for (const doc of docs) await tx.savepoint((sp) => insert(sp, [doc])).catch((err) => failed(doc, err));
         }
       }
 

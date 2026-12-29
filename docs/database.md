@@ -25,6 +25,8 @@ migration stops the server. To change the schema, append an entry; never edit on
 | `user_memories` | `models/user-memory.ts` | Persistent AI memory |
 | `user_tones` | `models/user-tone.ts` | Custom writing tone profiles |
 | `user_gmail` | `models/user-gmail.ts` | Encrypted Gmail tokens |
+| `counted_steps` | `models/user-usage.ts` | Ids of model steps already counted, kept for a day or more |
+| `data_move` | `lib/db.ts` | When the data was copied from MongoDB and when the app first started here |
 
 `user_id` is always the Auth0 user `sub`. Ids are 24 hex characters: those from MongoDB were kept, and new
 ones (`newId()`) look the same.
@@ -66,8 +68,8 @@ conversation does not lower them.
 | `updated_at` | timestamptz | |
 
 Before each message `checkLimit()` starts a new window when the period has passed, then refuses the message
-when the spend has reached the cap. After the reply `recordUsage()` adds its cost to `user_usage` and
-`user_limits` in one transaction.
+when the spend has reached the cap. After each step of the reply `recordUsage()` adds its cost to `user_usage`
+and `user_limits` in one statement.
 
 ### user_preferences, user_memories, user_tones, user_gmail
 
@@ -84,6 +86,11 @@ AES-256-GCM encrypted by `lib/gmail-crypto.ts`, with its `iv` and `auth_tag`; ne
 - Values go in as query parameters, never into the SQL text.
 - Counters are added to in the database (`x = x + $1`) and messages appended with `||`, in one statement, so
   replies that finish at the same time are all counted.
+- A reply is paid for, so the chat route saves it with `retryWrite()`: about 30 seconds of new attempts while
+  Postgres can't be reached, then one line in the log. The connection can also break after the write was stored,
+  so such a write carries an id and does nothing the second time.
+- No `begin()` while serving requests: when the connection breaks in the middle of a transaction, postgres.js
+  (3.4) throws where nothing can catch it. Use one statement with `WITH`.
 - Text from users, models and tools goes through `text()`, `cleanText()` or `cleanJson()`: Postgres refuses
   the NUL character, and jsonb also refuses half of an emoji.
 

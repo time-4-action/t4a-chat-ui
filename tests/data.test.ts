@@ -290,3 +290,19 @@ describe("checkLimit", () => {
     expect(await checkLimit(alice, now)).toMatchObject({ currentSpendUsd: 5, resetAt: null });
   });
 });
+
+describe("a write that is repeated", () => {
+  it("adds a step and a turn only once", async () => {
+    await store.setLimit(alice, { limitUsd: 9, period: "total", currentSpendUsd: 1, periodStart: new Date(0) });
+    const { _id } = await conversations.createConversation(alice);
+    const [step, t] = [newId(), turn("once")];
+    await Promise.all(Array.from({ length: 5 }, () => recordUsage(alice, step, reply(0.25))));
+    await Promise.all(Array.from({ length: 5 }, () => conversations.appendTurn(_id, alice, t)));
+    await conversations.appendTurn(_id, alice, turn("twice"));
+    expect(await listUsage(alice)).toMatchObject([{ conversationCount: 1, outputTokens: 20, totalCostUsd: 0.25 }]);
+    expect((await getLimit(alice))!.currentSpendUsd).toBe(1.25);
+    const c = (await conversations.getConversation(_id, alice))!;
+    expect(c.messages.map((m) => m.content)).toEqual(["once", "re: once", "twice", "re: twice"]);
+    expect(c.totalCostUsd).toBe(0.5);
+  });
+});

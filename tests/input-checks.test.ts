@@ -2,6 +2,7 @@ import { tool, jsonSchema, type UIMessage } from "ai";
 import { MockLanguageModelV3, simulateReadableStream } from "ai/test";
 import { NextRequest } from "next/server";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { contentDisposition } from "@/lib/content-disposition";
 import { inlineFilesOnly, keepInlineFiles } from "@/lib/message-files";
 import { calculateRequestCost } from "@/lib/models";
 import { fakes, loginAs } from "./helpers/fakes";
@@ -112,6 +113,8 @@ describe("message files", () => {
     "file:///tmp/a.png",
     "blob:https://files.example.com/1",
     "file-abc123",
+    "data:text/plain,hello",
+    "data:,https://files.example.com/;base64,x",
     "",
     null,
     { href: PNG },
@@ -159,6 +162,21 @@ describe("message files", () => {
     expect(fetched).not.toHaveBeenCalled();
     const result = model.prompts[0].find((m: Json) => m.role === "tool").content[0].output;
     expect(result).toEqual({ type: "json", value: output });
+  });
+
+  it("drops provider options that come with a part", async () => {
+    const options = { anthropic: { cacheControl: { type: "ephemeral", ttl: "1h" }, x: "from-the-page" } };
+    const lookup = { type: "tool-lookup", toolCallId: "c", state: "output-available", input: {}, output: "found" };
+    const res = await post({
+      messages: [
+        user(file(PNG, { providerMetadata: options }), { ...text("Look"), providerMetadata: options }),
+        { id: "a", role: "assistant", parts: [{ ...lookup, callProviderMetadata: options }, text("Yes")] },
+        user(text("And now?")),
+      ],
+    });
+    expect(await res.text()).toContain("Hello back");
+    expect(JSON.stringify(model.prompts[0])).toContain("found");
+    expect(JSON.stringify(model.prompts[0])).not.toContain("from-the-page");
   });
 
   it("has a second check in the AI SDK's download step", async () => {
@@ -291,6 +309,28 @@ describe("gmail attachments", () => {
     expect(h.get("content-type")).toBe(served);
     expect(h.get("content-disposition")).toMatch(/^attachment;/);
     expect(h.get("x-content-type-options")).toBe("nosniff");
+  });
+});
+
+describe("gmail attachment names", () => {
+  it.each([
+    ["offer.pdf", "offer.pdf", "offer.pdf"],
+    ["Ponudba č š ž Đ.pdf", "Ponudba c s z _.pdf", "Ponudba%20%C4%8D%20%C5%A1%20%C5%BE%20%C4%90.pdf"],
+    ["価格 €.pdf", "__ _.pdf", "%E4%BE%A1%E6%A0%BC%20%E2%82%AC.pdf"],
+    ['a"b\r\nX: y\\(1).pdf', "abX: y_(1).pdf", "abX%3A%20y%5C%281%29.pdf"],
+    ["", "attachment", "attachment"],
+  ])("%j", (name, ascii, encoded) => {
+    const value = contentDisposition("attachment", name);
+    expect(value).toBe(`attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`);
+    expect(() => new Headers({ "Content-Disposition": value })).not.toThrow();
+  });
+
+  it("work in the route", async () => {
+    const { GET } = await import("@/app/api/gmail/attachment/route");
+    const q = new URLSearchParams({ messageId: "m", attachmentId: "a", filename: "Račun š.pdf", mimeType: "application/pdf" });
+    const res = await GET(new NextRequest(`http://localhost/api/gmail/attachment?${q}`));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-disposition")).toContain("filename*=UTF-8''Ra%C4%8Dun%20%C5%A1.pdf");
   });
 });
 

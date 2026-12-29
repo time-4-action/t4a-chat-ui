@@ -240,6 +240,15 @@ describe("tones", () => {
 });
 
 describe("preferences", () => {
+  it("answers 400 when promptCaching is not true or false, and changes nothing", async () => {
+    for (const promptCaching of ["false", 0, {}]) {
+      const { status, json } = await call((await preferences()).PUT, { promptCaching, customInstructions: "x" });
+      expect(status).toBe(400);
+      expect(json.error).toContain("promptCaching");
+    }
+    expect((await call((await preferences()).GET)).json).toEqual({});
+  });
+
   it("is empty at first, fills the defaults on the first save, keeps what a later save leaves out", async () => {
     expect((await call((await preferences()).GET)).json).toEqual({});
 
