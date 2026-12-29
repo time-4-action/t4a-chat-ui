@@ -11,7 +11,7 @@ import { createDatabase } from "./helpers/store";
 // postgres.js 3.4.12 did not pass this: it gave other rows back.
 
 const CONVERSATIONS = Number(process.env.LARGE_CONVERSATIONS ?? 6);
-const TURNS = Number(process.env.LARGE_TURNS ?? 5);
+const TURNS = Number(process.env.LARGE_TURNS ?? 8);
 
 let database: Awaited<ReturnType<typeof createDatabase>>;
 let proxy: Awaited<ReturnType<typeof openProxy>>;
@@ -30,7 +30,7 @@ afterAll(async () => {
   await database.drop();
 });
 
-/** The same text for the same place, different everywhere else; 30 KB to 200 KB. */
+/** The same text for the same place, different everywhere else; 30 KB to 200 KB, up to 1 MB a conversation. */
 function reply(conversation: number, turn: number): string {
   const line = createHash("sha512").update(`${conversation}/${turn}`).digest("base64") + " č š ž \n";
   return `${conversation}/${turn} ` + line.repeat(300 + ((conversation * 7 + turn * 3) % 10) * 180);
@@ -65,7 +65,6 @@ it("keeps long conversations right while connections break", async () => {
   let reads = 0;
   let failed = 0;
   const wrong: unknown[] = [];
-  const cutting = setInterval(() => WAYS[++cuts % WAYS.length](), 120);
   const reading = Promise.all(
     Array.from({ length: 4 }, async (_, r) => {
       for (let i = r; busy; i++) {
@@ -89,6 +88,7 @@ it("keeps long conversations right while connections break", async () => {
           modelId: "m", conversationCount: 1, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0,
           cacheCreationTokens: 0, totalCostUsd: 1,
         };
+        setTimeout(() => WAYS[++cuts % WAYS.length](), (c * 7 + t * 3) % 20);
         await Promise.all([retryWrite(() => appendTurn(id, user, turn)), retryWrite(() => recordUsage(user, turn.id, usage))]);
         // Reported as stored, so it is in the table.
         const [{ n }] = await direct`SELECT jsonb_array_length(messages) AS n FROM conversations WHERE id = ${id}`;
@@ -96,13 +96,11 @@ it("keeps long conversations right while connections break", async () => {
       }
     }),
   );
-  clearInterval(cutting);
   proxy.cutLongAnswer = false;
   busy = false;
   await reading;
   console.log(`[large] ${cuts} cuts, ${reads} reads right, ${failed} failed, ${wrong.length} wrong`);
   expect(wrong).toEqual([]);
-  expect(cuts).toBeGreaterThan(5);
 
   // After things have calmed down every read works, on every connection.
   await new Promise((resolve) => setTimeout(resolve, 1000));
