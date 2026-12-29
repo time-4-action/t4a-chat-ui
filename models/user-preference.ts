@@ -41,10 +41,7 @@ export async function getPreferences(userId: string): Promise<UserPreference | n
 /** Saves the fields present in the request body and leaves the others alone; a nested group is replaced whole. */
 export async function savePreferences(userId: string, body: Record<string, unknown>): Promise<UserPreference> {
   const sql = getSql();
-  const caching = body.promptCaching;
-  if (caching !== undefined && caching !== null && typeof caching !== "boolean") {
-    throw new TypeError("promptCaching must be true or false");
-  }
+  const caching = body.promptCaching as boolean | null | undefined; // checked in the route
   const given = {
     updated_at: new Date(),
     ...(body.personalInfo !== undefined && { personal_info: sql.json(cleanJson(personalInfo(body.personalInfo))) }),

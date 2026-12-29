@@ -1,15 +1,21 @@
-// One-off copy of this app's data from MongoDB to Postgres, run by hand at
-// go-live (docs/deployment.md):
+// Copies this app's data from MongoDB to Postgres, run by hand at go-live
+// (docs/deployment.md):
 //
 //   npm run build:copy            one file without dependencies: dist/copy-from-mongo.cjs
-//   MONGODB_URI=... DATABASE_URL=... node dist/copy-from-mongo.cjs [--dry-run] [--replace]
+//   MONGODB_URI=... DATABASE_URL=... node dist/copy-from-mongo.cjs [--dry-run] [--overwrite]
 //
 // It only reads MongoDB and only writes Postgres; it calls nothing else. All
-// writes are one transaction. Running it again is safe: rows already there are
-// left alone and compared, a row that differs is reported.
-//   --dry-run   do everything, then roll back
-//   --replace   empty the tables first. Only while the app still runs on
-//               MongoDB: it deletes whatever the app wrote to Postgres.
+// writes are one transaction. Every run makes Postgres equal to MongoDB: rows
+// that are already right stay, changed ones are written again, and rows whose
+// document is gone are deleted. So copy once while the old app runs, and again
+// after stopping it: the second run only writes what changed in between.
+//
+// After go-live that would undo what people did, so it refuses to run once the
+// app has started on this Postgres, or when it finds rows it did not copy.
+//   --dry-run     do everything, then roll back
+//   --overwrite   run anyway. Whatever the app wrote to Postgres is lost: only
+//                 for a new try after going back to MongoDB, with the app that
+//                 uses Postgres stopped.
 //
 // It ends with the counts and exits 1 when a document did not arrive exactly
 // once. The report names collections, ids and fields, never contents.
@@ -22,10 +28,10 @@ import { communicationStyle, personalInfo } from "@/models/user-preference";
 type Doc = Record<string, unknown>;
 type Row = Record<string, postgres.ParameterOrJSON<never> | null>;
 
-const notes = new Map<string, string[]>();
+const notes = new Map<string, Set<string>>();
 function note(where: string, id: string, what: string) {
   const key = `${where}: ${what}`;
-  notes.set(key, [...(notes.get(key) ?? []), id]);
+  notes.set(key, (notes.get(key) ?? new Set()).add(id));
 }
 
 /** Reads the fields of one document, noting everything that is missing or not of the expected type. */
@@ -145,7 +151,7 @@ function messages(r: Reader): postgres.JSONValue {
 
 const PERIODS = ["monthly", "weekly", "daily", "total"];
 
-const COPIES: { collection: string; table: string; row: (r: Reader, json: (v: postgres.JSONValue) => postgres.Parameter) => Row }[] = [
+const COPIES: { collection: string; table: string; key?: string[]; row: (r: Reader, json: (v: postgres.JSONValue) => postgres.Parameter) => Row }[] = [
   {
     collection: "conversations",
     table: "conversations",
@@ -168,6 +174,7 @@ const COPIES: { collection: string; table: string; row: (r: Reader, json: (v: po
   {
     collection: "userusages",
     table: "user_usage",
+    key: ["user_id", "model_id"],
     row: (r) => ({
       user_id: r.required("userId"),
       model_id: r.required("modelId"),
@@ -182,6 +189,7 @@ const COPIES: { collection: string; table: string; row: (r: Reader, json: (v: po
   {
     collection: "userlimits",
     table: "user_limits",
+    key: ["user_id"],
     row: (r) => {
       const period = r.required("period");
       if (!PERIODS.includes(period)) r.note("period is not one the app knows, kept as it is");
@@ -262,9 +270,26 @@ const COPIES: { collection: string; table: string; row: (r: Reader, json: (v: po
 
 class DryRun extends Error {}
 
+/** Why Postgres must not be made equal to MongoDB any more, if so. */
+async function inUse(tx: Tx): Promise<string | null> {
+  const events = await tx<{ event: string; at: Date }[]>`SELECT event, at FROM data_move`;
+  const at = (event: string) => events.find((e) => e.event === event)?.at;
+  if (at("in_use")) return `the app has run on this Postgres since ${at("in_use")!.toISOString()}`;
+  const copied = at("copied");
+  for (const { table } of COPIES) {
+    if (!copied) {
+      if ((await tx`SELECT 1 FROM ${tx(table)} LIMIT 1`).length) return `${table} has rows this script did not copy`;
+    } else if (table !== "user_usage") {
+      const newer = await tx`SELECT 1 FROM ${tx(table)} WHERE updated_at > ${copied} LIMIT 1`;
+      if (newer.length) return `${table} has rows newer than the last copy`;
+    }
+  }
+  return null;
+}
+
 async function main(): Promise<boolean> {
   const args = process.argv.slice(2);
-  const unknown = args.filter((a) => a !== "--dry-run" && a !== "--replace");
+  const unknown = args.filter((a) => a !== "--dry-run" && a !== "--overwrite");
   if (unknown.length) throw new Error(`unknown argument ${unknown[0]}`);
   const dryRun = args.includes("--dry-run");
   const { MONGODB_URI, DATABASE_URL } = process.env;
@@ -273,38 +298,78 @@ async function main(): Promise<boolean> {
   const mongo = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 10_000 });
   const sql = connect(DATABASE_URL, 1);
   const problems: string[] = [];
-  const counts: { collection: string; documents: number; table: string; rows: number; added: number }[] = [];
+  const counts: { collection: string; documents: number; table: string; rows: number; written: number }[] = [];
 
   const copy = async (tx: Tx) => {
     await applyMigrations(tx);
-    if (args.includes("--replace")) await tx`TRUNCATE ${tx(COPIES.map((c) => c.table))}`;
+    if (args.includes("--overwrite")) {
+      await tx`DELETE FROM data_move`;
+    } else {
+      const reason = await inUse(tx);
+      if (reason) throw new Error(`${reason}. Copying would undo what was done there; see --overwrite`);
+    }
 
-    for (const { collection, table, row } of COPIES) {
+    for (const { collection, table, key = ["id"], row } of COPIES) {
       const source = mongo.db().collection(collection);
-      let added = 0;
-      for await (const doc of source.find().sort({ _id: 1 })) {
+      const read = (doc: Doc) => {
         const r = new Reader(collection, doc);
+        const values = row(r, (v) => tx.json(v) as postgres.Parameter);
+        r.noteUnknown();
+        return values;
+      };
+      const failed = (doc: Doc, err: unknown) =>
+        problems.push(`${collection} ${new Reader(collection, doc).id}: NOT copied, ${(err as Error).message}`);
+      /** The key of the row that holds exactly these values. The equality on the key lets it use the index. */
+      const find = async (on: Tx, values: Row) => {
+        const isKey = key.map((k) => on`AND ${on(k)} = ${values[k] as string}`);
+        const same = Object.entries(values).map(([k, v]) => on`AND ${on(k)} IS NOT DISTINCT FROM ${v as string}`);
+        const [found] = await on`SELECT ${on(key)} FROM ${on(table)} WHERE true ${isKey} ${same}`;
+        return found && key.map((k) => found[k] as string);
+      };
+
+      // First the old rows go, then the new ones come: a tone that is active
+      // now must not meet the one that was active at the last copy.
+      const right: string[][] = [];
+      const toWrite: Doc["_id"][] = [];
+      let documents = 0;
+      for await (const doc of source.find().sort({ _id: 1 })) {
+        documents++;
         try {
-          const values = row(r, (v) => tx.json(v) as postgres.Parameter);
-          r.noteUnknown();
-          await tx.savepoint(async (sp) => {
-            const inserted = await sp`INSERT INTO ${sp(table)} ${sp(values as Doc as never)} ON CONFLICT DO NOTHING`;
-            added += inserted.count;
-            const same = Object.entries(values).map(([k, v]) => sp`AND ${sp(k)} IS NOT DISTINCT FROM ${v as string}`);
-            const found = await sp`SELECT 1 FROM ${sp(table)} WHERE true ${same}`;
-            if (found.length !== 1) {
-              throw new Error("Postgres holds a different row for it (a duplicate, or changed since an earlier copy)");
-            }
-          });
+          const found = await find(tx, read(doc));
+          if (found) right.push(found);
+          else toWrite.push(doc._id);
         } catch (err) {
-          problems.push(`${collection} ${r.id}: NOT copied, ${(err as Error).message}`);
+          failed(doc, err);
         }
       }
-      const documents = await source.countDocuments();
+      await tx`
+        DELETE FROM ${tx(table)} WHERE jsonb_build_array(${tx(key)})
+          NOT IN (SELECT jsonb_array_elements(${tx.json(right)}::jsonb))`;
+
+      for (const _id of toWrite) {
+        const doc = await source.findOne({ _id: _id as ObjectId });
+        if (!doc) {
+          documents--; // deleted a moment ago, the old app still runs
+          continue;
+        }
+        try {
+          const values = read(doc);
+          await tx.savepoint(async (sp) => {
+            await sp`INSERT INTO ${sp(table)} ${sp(values as Doc as never)}`;
+            if (!(await find(sp, values))) throw new Error("Postgres did not store it as it is");
+          });
+        } catch (err) {
+          failed(doc, err);
+        }
+      }
+
       const [{ rows }] = await tx<{ rows: number }[]>`SELECT count(*)::int AS rows FROM ${tx(table)}`;
-      counts.push({ collection, documents, table, rows, added });
+      counts.push({ collection, documents, table, rows, written: rows - right.length });
       if (documents !== rows) problems.push(`${collection}: ${documents} documents but ${rows} rows in ${table}`);
     }
+    await tx`
+      INSERT INTO data_move (event, at) VALUES ('copied', clock_timestamp())
+      ON CONFLICT (event) DO UPDATE SET at = excluded.at`;
     if (dryRun) throw new DryRun();
   };
 
@@ -318,13 +383,14 @@ async function main(): Promise<boolean> {
   }
 
   if (notes.size) console.log("\nMissing or odd fields:");
-  for (const [what, ids] of notes) {
+  for (const [what, set] of notes) {
+    const ids = [...set];
     console.log(`  ${what} (${ids.length}: ${ids.slice(0, 5).join(", ")}${ids.length > 5 ? ", ..." : ""})`);
   }
   console.log("\nCounts:");
   for (const c of counts) {
     const mark = c.documents === c.rows ? "ok" : "MISMATCH";
-    console.log(`  ${c.collection} ${c.documents} -> ${c.table} ${c.rows} (${c.added} added) ${mark}`);
+    console.log(`  ${c.collection} ${c.documents} -> ${c.table} ${c.rows} (${c.written} written) ${mark}`);
   }
   if (problems.length) console.log(`\nProblems:\n  ${problems.join("\n  ")}`);
   const result = problems.length ? `FAILED: ${problems.length} problem(s) above` : "OK: every document is in Postgres";

@@ -27,6 +27,7 @@ beforeEach(() => {
 });
 
 const turn = (text: string, costUsd = 0.25): conversations.Turn => ({
+  id: newId(),
   model: "m",
   costUsd,
   user: { content: text, files: [], parts: null },
@@ -138,7 +139,7 @@ describe("one user's data", () => {
     await memory.saveMemory(alice, { workContext: "mine" });
     await savePreferences(alice, { customInstructions: "mine" });
     await gmail.saveGmailToken(alice, { encryptedRefreshToken: "c", iv: "i", authTag: "t" }, "alice@example.com");
-    await recordUsage(alice, reply(1));
+    await recordUsage(alice, newId(), reply(1));
 
     expect(await conversations.getConversation(c._id, bob)).toBeNull();
     expect(await conversations.listConversations(bob)).toEqual([]);
@@ -180,7 +181,7 @@ describe("things that happen at the same time", () => {
     const N = 20;
     await Promise.all(
       Array.from({ length: N }, async (_, i) => {
-        await recordUsage(alice, reply(0.25));
+        await recordUsage(alice, newId(), reply(0.25));
         await conversations.appendTurn(_id, alice, turn(`q${i}`));
       }),
     );
@@ -224,7 +225,7 @@ describe("things that happen at the same time", () => {
     for (let i = 0; i < 10; i++) {
       await store.setLimit(alice, { limitUsd: 5, period: "daily", currentSpendUsd: 6, periodStart: old });
       expect(await checkLimit(alice)).toBeNull();
-      await Promise.all([recordUsage(alice, reply(0.5)), ...Array.from({ length: 5 }, () => checkLimit(alice))]);
+      await Promise.all([recordUsage(alice, newId(), reply(0.5)), ...Array.from({ length: 5 }, () => checkLimit(alice))]);
       expect((await getLimit(alice))!.currentSpendUsd).toBe(0.5);
     }
   });

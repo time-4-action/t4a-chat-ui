@@ -20,12 +20,14 @@ export async function listUsage(userId: string): Promise<UserUsage[]> {
 }
 
 /**
- * Adds one reply to the user's usage and to the spending limit's current
- * window, both or neither. The additions happen in the database, so replies
- * that finish together are all counted.
+ * Adds one step of a reply to the user's usage and to the spending limit's
+ * current window, both or neither, and only once per step id. The additions
+ * happen in the database, so replies that finish together are all counted.
  */
-export async function recordUsage(userId: string, u: UserUsage): Promise<void> {
+export async function recordUsage(userId: string, stepId: string, u: UserUsage): Promise<void> {
   await getSql().begin(async (tx) => {
+    const { count } = await tx`INSERT INTO counted_steps (id) VALUES (${stepId}) ON CONFLICT DO NOTHING`;
+    if (count === 0) return;
     await tx`
       INSERT INTO user_usage AS t (user_id, model_id, conversation_count, input_tokens, output_tokens,
         cache_read_tokens, cache_creation_tokens, total_cost_usd)

@@ -12,6 +12,9 @@ export function connect(url: string, max = 10) {
   return postgres(url, {
     max,
     idle_timeout: 60,
+    // After an outage, try again at once instead of backing off for up to 20 s.
+    connect_timeout: 10,
+    backoff: () => 0.5,
     connection: { TimeZone: "UTC" },
     onnotice: () => {},
     // Token counters are bigint; they come back as numbers, not strings.
@@ -65,6 +68,20 @@ const MIGRATIONS: string[] = [
     current_spend_usd double precision,
     period_start      timestamptz,
     updated_at        timestamptz
+  );
+
+  -- Model steps already added to user_usage and user_limits, so that a repeated
+  -- write is not counted twice.
+  CREATE TABLE counted_steps (
+    id         text PRIMARY KEY,
+    counted_at timestamptz NOT NULL DEFAULT now()
+  );
+
+  -- 'copied': the last copy from MongoDB. 'in_use': the app has started on this
+  -- database, so the copy must not touch it any more.
+  CREATE TABLE data_move (
+    event text PRIMARY KEY,
+    at    timestamptz NOT NULL
   );
 
   CREATE TABLE user_preferences (
@@ -132,8 +149,46 @@ export async function applyMigrations(tx: Tx): Promise<void> {
   }
 }
 
+/** Called when the app starts. */
 export async function migrate(): Promise<void> {
-  await getSql().begin(applyMigrations);
+  await getSql().begin(async (tx) => {
+    await applyMigrations(tx);
+    await tx`INSERT INTO data_move (event, at) VALUES ('in_use', now()) ON CONFLICT DO NOTHING`;
+    await tx`DELETE FROM counted_steps WHERE counted_at < now() - interval '1 day'`;
+  });
+}
+
+/** An error in one line for the log: its code and message, never its other fields. */
+export function errorLine(err: unknown): string {
+  const { code, message } = (err ?? {}) as { code?: string; message?: string };
+  return [code, message].filter(Boolean).join(" ") || "unknown error";
+}
+
+const CONNECTION_ERRORS = new Set([
+  // postgres.js
+  "CONNECTION_CLOSED", "CONNECTION_DESTROYED", "CONNECT_TIMEOUT",
+  // Node
+  "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EAI_AGAIN",
+  // Postgres: shutting down, crashed, starting, too many connections
+  "57P01", "57P02", "57P03", "53300",
+]);
+
+/**
+ * Repeats a write for about 30 seconds while the database can't be reached. The
+ * connection can also break after the write was stored, so the write itself
+ * must be safe to repeat.
+ */
+export async function retryWrite(write: () => Promise<void>, retryFor = 30_000): Promise<void> {
+  const end = Date.now() + retryFor;
+  for (;;) {
+    try {
+      return await write();
+    } catch (err) {
+      const code = String((err as { code?: string }).code);
+      if (!(CONNECTION_ERRORS.has(code) || code.startsWith("08")) || Date.now() >= end) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
 }
 
 /** A new id in the format of the ids that came from MongoDB: 24 hex characters, time first. */

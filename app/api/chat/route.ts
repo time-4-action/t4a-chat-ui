@@ -13,6 +13,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { DEFAULT_MODEL, ModelId, MODEL_CONFIGS, calculateRequestCost } from "@/lib/models";
 import { getGmailAccessToken } from "@/lib/gmail-token";
 import { buildGmailTools } from "@/lib/gmail-tools";
+import { errorLine, newId, retryWrite } from "@/lib/db";
 import { inlineFilesOnly, keepInlineFiles } from "@/lib/message-files";
 
 const anthropic = createAnthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
@@ -528,6 +529,13 @@ CRITICAL: Never respond with email content without first calling gmail_read_mess
     return { cacheReadTokens, cacheWriteTokens, noCacheInputTokens, outputTokens, cost };
   }
 
+  // Saved while the reply goes on, and again for a while if the database is away.
+  const replyId = newId();
+  const saving: Promise<void>[] = [];
+  function save(what: string, write: () => Promise<void>) {
+    saving.push(retryWrite(write).catch((err) => console.error(`[chat] ${what} not saved:`, errorLine(err))));
+  }
+
   try {
     const result = streamText({
       model: getModel(modelId),
@@ -539,9 +547,9 @@ CRITICAL: Never respond with email content without first calling gmail_read_mess
       experimental_download: inlineFilesOnly,
       ...(Object.keys(mcpTools).length > 0 && { tools: mcpTools }),
       // Every step is paid for, so every step is counted, whatever becomes of the reply.
-      onStepFinish: async ({ usage, stepNumber }) => {
+      onStepFinish: ({ usage, stepNumber }) => {
         const { cost, noCacheInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = priceUsage(usage);
-        await recordUsage(session.user.sub, {
+        save(`usage of one step (${cost} USD)`, () => recordUsage(session.user.sub, `${replyId}-${stepNumber}`, {
           modelId,
           conversationCount: conversationId && isFirst && stepNumber === 0 ? 1 : 0,
           inputTokens: noCacheInputTokens,
@@ -549,12 +557,12 @@ CRITICAL: Never respond with email content without first calling gmail_read_mess
           cacheReadTokens,
           cacheCreationTokens: cacheWriteTokens,
           totalCostUsd: cost,
-        });
+        }));
       },
       onFinish: async ({ text, totalUsage, steps }) => {
         console.log("[chat] totalUsage:", JSON.stringify(totalUsage));
         await mcpClient?.close();
-        if (req.signal.aborted) return; // a stopped reply is not saved
+        if (req.signal.aborted) return void (await Promise.all(saving)); // a stopped reply is not saved
 
         // Memory update — only when there's actual text exchange
         if (text && lastUserText) {
@@ -595,14 +603,16 @@ CRITICAL: Never respond with email content without first calling gmail_read_mess
             { type: "text", text: lastUserText, state: "done" },
           ];
 
-          await appendTurn(conversationId, session.user.sub, {
+          save(`a reply in conversation ${conversationId}`, () => appendTurn(conversationId, session.user.sub, {
+            id: replyId,
             model: modelId,
             costUsd: reqCost,
             title: isFirst ? titleSource.slice(0, 60) : undefined,
             user: { content: lastUserText, files: lastUserFiles, parts: userParts },
             assistant: { content: text, parts: assistantParts },
-          });
+          }));
         }
+        await Promise.all(saving);
       },
     });
 

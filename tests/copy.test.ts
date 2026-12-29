@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { build } from "esbuild";
 import { Decimal128, Long, MongoClient, ObjectId, type Db } from "mongodb";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { connect, type Sql } from "@/lib/db";
+import { applyMigrations, connect, getSql, migrate, type Sql } from "@/lib/db";
 import { decrypt, encrypt } from "@/lib/gmail-crypto";
 import { createDatabase } from "./helpers/store";
 
@@ -104,7 +104,7 @@ async function seedAll() {
 }
 
 describe("copy-from-mongo", () => {
-  it("copies every collection exactly, and again without effect", async () => {
+  it("copies every collection exactly, and writes nothing the second time", async () => {
     const seeded = await seedAll();
     const first = await run();
     expect(first.out).toContain("OK: every document is in Postgres");
@@ -146,14 +146,14 @@ describe("copy-from-mongo", () => {
 
     const second = await run();
     expect(second.code).toBe(0);
-    expect(second.out).toContain("conversations 1 -> conversations 1 (0 added) ok");
+    expect(second.out).toContain("conversations 1 -> conversations 1 (0 written) ok");
   });
 
   it("--dry-run reports the same and writes nothing", async () => {
     await seedAll();
     const { code, out } = await run("--dry-run");
     expect(code).toBe(0);
-    expect(out).toContain("conversations 1 -> conversations 1 (1 added) ok");
+    expect(out).toContain("conversations 1 -> conversations 1 (1 written) ok");
     expect(out).toContain("dry run, nothing was written");
     expect(await sql`SELECT 1 FROM information_schema.tables WHERE table_schema = 'public'`).toHaveLength(0);
   });
@@ -219,26 +219,82 @@ describe("copy-from-mongo", () => {
     const { code, out } = await run();
     expect(code).toBe(1);
     expect(out).toContain(`usergmails ${bad.toHexString()}: NOT copied, encryptedRefreshToken is missing`);
-    expect(out).toContain("usergmails 2 -> user_gmail 1 (1 added) MISMATCH");
-    expect(out).toContain("usermemories 2 -> user_memories 1 (1 added) MISMATCH");
+    expect(out).toContain("usergmails 2 -> user_gmail 1 (1 written) MISMATCH");
+    expect(out).toContain("usermemories 2 -> user_memories 1 (1 written) MISMATCH");
     expect(await sql`SELECT 1 FROM user_gmail`).toHaveLength(1);
   });
 
-  it("never overwrites what the app wrote since; --replace starts over", async () => {
+  it("a second run brings over only what changed in MongoDB since", async () => {
     const { conversation: c } = await seedAll();
-    await run();
-    await sql`UPDATE conversations SET title = 'Renamed on Postgres'`;
-    await sql`INSERT INTO conversations (id, user_id) VALUES ('new-on-postgres', ${ALICE})`;
-    const again = await run();
-    expect(again.code).toBe(1);
-    expect(again.out).toContain(`conversations ${c._id.toHexString()}: NOT copied, Postgres holds a different row`);
-    expect(again.out).toContain("conversations: 1 documents but 2 rows");
-    expect((await sql`SELECT title FROM conversations WHERE id = ${c._id.toHexString()}`)[0].title).toBe("Renamed on Postgres");
+    const [renamed, deleted] = [conversation({ title: "Old name" }), conversation()];
+    await db.collection("conversations").insertMany([renamed, deleted]);
+    const other = await db.collection("usertones").insertOne({ userId: ALICE, name: "Long", isActive: false, createdAt: T, updatedAt: T });
+    expect((await run()).code).toBe(0);
+    const [{ xmin }] = await sql`SELECT xmin::text FROM conversations WHERE id = ${c._id.toHexString()}`;
 
-    expect((await run("--replace", "--dry-run")).code).toBe(0);
-    expect(await sql`SELECT 1 FROM conversations`).toHaveLength(2);
-    expect((await run("--replace")).code).toBe(0);
-    expect((await sql`SELECT title FROM conversations`).map((r) => r.title)).toEqual(["Prices"]);
+    // What people can do in the old app between the two runs.
+    await db.collection("conversations").updateOne({ _id: renamed._id }, { $set: { title: "New name" } });
+    await db.collection("conversations").deleteOne({ _id: deleted._id });
+    await db.collection("conversations").insertOne(conversation({ title: "New" }));
+    await db.collection("userusages").updateOne({}, { $inc: { outputTokens: 5 } });
+    await db.collection("userlimits").updateOne({}, { $set: { currentSpendUsd: 2 } });
+    await db.collection("usertones").updateOne({ name: "Brief" }, { $set: { isActive: false } });
+    await db.collection("usertones").updateOne({ name: "Long" }, { $set: { isActive: true } });
+    const gmail = (await db.collection("usergmails").findOne())!;
+    await db.collection("usergmails").deleteOne({});
+    await db.collection("usergmails").insertOne({ ...gmail, _id: new ObjectId() }); // disconnected and connected again
+
+    const { code, out } = await run();
+    expect(out).toContain("conversations 3 -> conversations 3 (2 written) ok");
+    expect(out).toContain("userusages 1 -> user_usage 1 (1 written) ok");
+    expect(out).toContain("usermemories 1 -> user_memories 1 (0 written) ok");
+    expect(code).toBe(0);
+    expect((await sql`SELECT title FROM conversations ORDER BY title`).map((r) => r.title)).toEqual(["New", "New name", "Prices"]);
+    expect(await sql`SELECT 1 FROM conversations WHERE id = ${c._id.toHexString()} AND xmin::text = ${xmin}`).toHaveLength(1);
+    expect((await sql`SELECT output_tokens FROM user_usage`)[0].output_tokens).toBe(7);
+    expect((await sql`SELECT current_spend_usd AS usd FROM user_limits`)[0].usd).toBe(2);
+    expect((await sql`SELECT id FROM user_tones WHERE is_active`).map((r) => r.id)).toEqual([other.insertedId.toHexString()]);
+  });
+
+  it("refuses once the app has started on Postgres, unless told to overwrite", async () => {
+    await seedAll();
+    await run();
+    // The app starts, and a user deletes a conversation.
+    process.env.DATABASE_URL = target.url;
+    await migrate();
+    await getSql().end();
+    await sql`DELETE FROM conversations`;
+
+    for (const args of [[], ["--dry-run"]]) {
+      const { code, out } = await run(...args);
+      expect(code).toBe(1);
+      expect(out).toContain("nothing was written: the app has run on this Postgres since");
+      expect(await sql`SELECT 1 FROM conversations`).toHaveLength(0);
+    }
+
+    expect((await run("--overwrite", "--dry-run")).code).toBe(0);
+    expect(await sql`SELECT 1 FROM conversations`).toHaveLength(0);
+    expect((await run("--overwrite")).code).toBe(0);
+    expect(await sql`SELECT 1 FROM conversations`).toHaveLength(1);
+    // From here it is a first copy again.
+    expect((await run()).code).toBe(0);
+  });
+
+  it("refuses when Postgres holds rows it did not copy or newer ones", async () => {
+    await seedAll();
+    await sql.begin(applyMigrations);
+    await sql`INSERT INTO conversations (id, user_id) VALUES ('other', ${ALICE})`;
+    const first = await run();
+    expect(first.code).toBe(1);
+    expect(first.out).toContain("conversations has rows this script did not copy");
+    await sql`DELETE FROM conversations`;
+    expect((await run()).code).toBe(0);
+
+    await sql`UPDATE user_limits SET limit_usd = 50, updated_at = now()`; // as t4a-admin does
+    const second = await run();
+    expect(second.code).toBe(1);
+    expect(second.out).toContain("user_limits has rows newer than the last copy");
+    expect((await sql`SELECT limit_usd FROM user_limits`)[0].limit_usd).toBe(50);
   });
 
   it("refuses a mistyped option before touching anything", async () => {

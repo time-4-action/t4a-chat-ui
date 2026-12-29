@@ -86,6 +86,8 @@ export async function deleteConversation(id: string, userId: string): Promise<vo
 }
 
 export interface Turn {
+  /** Id of the question's message (newId()). A turn already stored under it is not stored again. */
+  id: string;
   model: string;
   costUsd: number;
   /** Set on the first turn only. */
@@ -94,12 +96,12 @@ export interface Turn {
   assistant: { content: string; parts: unknown };
 }
 
-/** Appends a question and its reply. One statement, so turns that finish together are all kept. */
+/** Appends a question and its reply, once. One statement, so turns that finish together are all kept. */
 export async function appendTurn(id: string, userId: string, turn: Turn): Promise<void> {
   const sql = getSql();
   const now = new Date();
   const messages = [
-    { _id: newId(), role: "user", ...turn.user, createdAt: now },
+    { _id: turn.id, role: "user", ...turn.user, createdAt: now },
     { _id: newId(), role: "assistant", files: [], ...turn.assistant, createdAt: now },
   ];
   await sql`
@@ -109,5 +111,6 @@ export async function appendTurn(id: string, userId: string, turn: Turn): Promis
         model = ${turn.model},
         updated_at = ${now}
         ${turn.title === undefined ? sql`` : sql`, title = ${cleanText(turn.title)}`}
-    WHERE id = ${id} AND user_id = ${userId}`;
+    WHERE id = ${id} AND user_id = ${userId}
+      AND NOT coalesce(messages, '[]') @> ${sql.json([{ _id: turn.id }])}::jsonb`;
 }
