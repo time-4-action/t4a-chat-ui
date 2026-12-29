@@ -1,5 +1,6 @@
 import { auth0 } from "@/lib/auth";
 import { getGmailAccessToken } from "@/lib/gmail-token";
+import { isInlineImage } from "@/lib/inline-images";
 import { google } from "googleapis";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -22,7 +23,6 @@ export async function GET(req: NextRequest) {
     "image/png",
     "image/gif",
     "image/webp",
-    "image/svg+xml",
     "text/plain",
     "text/csv",
     "application/zip",
@@ -58,7 +58,7 @@ export async function GET(req: NextRequest) {
   const raw = res.data.data ?? "";
   const bytes = Buffer.from(raw.replace(/-/g, "+").replace(/_/g, "/"), "base64");
 
-  const isInline = mimeType.startsWith("image/");
+  const isInline = isInlineImage(mimeType);
   const disposition = isInline
     ? `inline; filename="${filename}"`
     : `attachment; filename="${filename}"`;
