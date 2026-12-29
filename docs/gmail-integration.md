@@ -76,8 +76,8 @@ GMAIL_MCP_SERVER_URL=https://your-gmail-mcp-server.example.com/sse
 2. Browser navigates to `/api/gmail/connect`
 3. App builds Google OAuth URL with `access_type=offline` and `prompt=consent`
 4. Google shows consent screen; user approves
-5. Google redirects to `/api/gmail/callback?code=...&state=<userId>`
-6. App verifies `state === session.user.sub` (CSRF protection)
+5. Google redirects to `/api/gmail/callback?code=...&state=...`
+6. App verifies `state` against its one-time cookie and the user (CSRF protection)
 7. App exchanges `code` for `{ access_token, refresh_token }`
 8. App fetches user's Google email from userinfo endpoint
 9. App encrypts `refresh_token` with AES-256-GCM
@@ -136,8 +136,8 @@ email           — get user's email address
 ```
 
 ### CSRF Protection
-- OAuth `state` parameter set to `session.user.sub`
-- Callback verifies `state === session.user.sub` before proceeding
+- OAuth `state` is random for each attempt and tied to the user (`lib/gmail-state.ts`)
+- Callback checks it against an httpOnly cookie that is valid for 10 minutes and used once
 
 ### No Sensitive Logging
 - Tokens never appear in `console.log`

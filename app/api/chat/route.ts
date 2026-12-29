@@ -1,5 +1,5 @@
 import { auth0 } from "@/lib/auth";
-import { appendTurn, isOthersConversation } from "@/models/conversation";
+import { appendTurn, ownsConversation } from "@/models/conversation";
 import { recordUsage } from "@/models/user-usage";
 import { checkLimit } from "@/models/user-limit";
 import { getPreferences } from "@/models/user-preference";
@@ -8,11 +8,12 @@ import { getActiveTone, getTone } from "@/models/user-tone";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createMCPClient } from "@ai-sdk/mcp";
-import { streamText, generateText, stepCountIs, convertToModelMessages, UIMessage, ToolSet } from "ai";
+import { streamText, generateText, stepCountIs, convertToModelMessages, LanguageModelUsage, UIMessage, ToolSet } from "ai";
 import { NextRequest, NextResponse } from "next/server";
 import { DEFAULT_MODEL, ModelId, MODEL_CONFIGS, calculateRequestCost } from "@/lib/models";
 import { getGmailAccessToken } from "@/lib/gmail-token";
 import { buildGmailTools } from "@/lib/gmail-tools";
+import { inlineFilesOnly, keepInlineFiles } from "@/lib/message-files";
 
 const anthropic = createAnthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const openai = createOpenAI({ apiKey: process.env.OPENAI_API_KEY });
@@ -370,13 +371,14 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const { messages: uiMessages, conversationId, mode, model: requestedModel, toneId } = await req.json() as {
+  const { messages: sentMessages, conversationId, mode, model: requestedModel, toneId } = await req.json() as {
     messages: UIMessage[];
     conversationId?: string;
     mode?: string;
     model?: string;
     toneId?: string;
   };
+  const uiMessages = keepInlineFiles(sentMessages);
 
   const modelId: ModelId = (requestedModel as ModelId) ?? DEFAULT_MODEL;
   const isAnthropicModel = MODEL_CONFIGS[modelId].provider === "anthropic";
@@ -386,9 +388,9 @@ export async function POST(req: NextRequest) {
   // Without this check, an admin opening someone else's link and typing into the
   // input would append messages to that user's conversation under the admin's identity.
   if (conversationId) {
-    if (await isOthersConversation(conversationId, session.user.sub)) {
+    if (!(await ownsConversation(conversationId, session.user.sub))) {
       return NextResponse.json(
-        { error: "forbidden", message: "Cannot send messages in another user's conversation." },
+        { error: "forbidden", message: "This conversation doesn't exist or belongs to another user." },
         { status: 403 }
       );
     }
@@ -511,16 +513,48 @@ CRITICAL: Never respond with email content without first calling gmail_read_mess
 
   const systemPrompt = systemPromptBase + gmailPromptSection;
 
+  const isFirst = uiMessages.filter((m) => m.role === "user").length === 1;
+
+  // For Anthropic: inputTokenDetails breaks down cache buckets for accurate pricing.
+  // For OpenAI: no cache breakdown — use inputTokens directly at full price.
+  function priceUsage(usage: LanguageModelUsage) {
+    const cacheReadTokens    = usage.inputTokenDetails?.cacheReadTokens  ?? 0;
+    const cacheWriteTokens   = usage.inputTokenDetails?.cacheWriteTokens ?? 0;
+    const noCacheInputTokens = isAnthropicModel
+      ? (usage.inputTokenDetails?.noCacheTokens ?? 0)
+      : (usage.inputTokens ?? 0);
+    const outputTokens       = usage.outputTokens ?? 0;
+    const cost = calculateRequestCost(modelId, noCacheInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens);
+    return { cacheReadTokens, cacheWriteTokens, noCacheInputTokens, outputTokens, cost };
+  }
+
   try {
     const result = streamText({
       model: getModel(modelId),
       system: systemPrompt,
       messages,
-      stopWhen: stepCountIs(10),
+      // After the browser has gone (Stop, closed tab) the current step still
+      // finishes, so its usage is known, but no new one starts.
+      stopWhen: [stepCountIs(10), () => req.signal.aborted],
+      experimental_download: inlineFilesOnly,
       ...(Object.keys(mcpTools).length > 0 && { tools: mcpTools }),
+      // Every step is paid for, so every step is counted, whatever becomes of the reply.
+      onStepFinish: async ({ usage, stepNumber }) => {
+        const { cost, noCacheInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = priceUsage(usage);
+        await recordUsage(session.user.sub, {
+          modelId,
+          conversationCount: conversationId && isFirst && stepNumber === 0 ? 1 : 0,
+          inputTokens: noCacheInputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheCreationTokens: cacheWriteTokens,
+          totalCostUsd: cost,
+        });
+      },
       onFinish: async ({ text, totalUsage, steps }) => {
         console.log("[chat] totalUsage:", JSON.stringify(totalUsage));
         await mcpClient?.close();
+        if (req.signal.aborted) return; // a stopped reply is not saved
 
         // Memory update — only when there's actual text exchange
         if (text && lastUserText) {
@@ -528,35 +562,15 @@ CRITICAL: Never respond with email content without first calling gmail_read_mess
         }
 
         if (conversationId && text) {
-          const isFirst = uiMessages.filter((m) => m.role === "user").length === 1;
-
           // totalUsage aggregates across all steps (tool call rounds).
-          // For Anthropic: inputTokenDetails breaks down cache buckets for accurate pricing.
-          // For OpenAI: no cache breakdown — use inputTokens directly at full price.
-          const cacheReadTokens    = totalUsage.inputTokenDetails?.cacheReadTokens  ?? 0;
-          const cacheWriteTokens   = totalUsage.inputTokenDetails?.cacheWriteTokens ?? 0;
-          const noCacheInputTokens = isAnthropicModel
-            ? (totalUsage.inputTokenDetails?.noCacheTokens ?? 0)
-            : (totalUsage.inputTokens ?? 0);
-          const outputTokens       = totalUsage.outputTokens ?? 0;
+          const { cost: reqCost, noCacheInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = priceUsage(totalUsage);
 
           console.log("[chat] tokens — noCache:", noCacheInputTokens, "cacheRead:", cacheReadTokens, "cacheWrite:", cacheWriteTokens, "output:", outputTokens);
-
-          const reqCost = calculateRequestCost(modelId, noCacheInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens);
 
           // Conversation title: prefer user text, fall back to first attached filename
           const firstFileName = lastUserFiles[0]?.filename;
           const titleSource = lastUserText || (firstFileName ? `[File] ${firstFileName}` : "New Chat");
 
-          await recordUsage(session.user.sub, {
-            modelId,
-            conversationCount: isFirst ? 1 : 0,
-            inputTokens: noCacheInputTokens,
-            outputTokens,
-            cacheReadTokens,
-            cacheCreationTokens: cacheWriteTokens,
-            totalCostUsd: reqCost,
-          });
           // Reconstruct full UIMessage parts from steps for proper history rendering
           const assistantParts: any[] = [];
           for (const step of steps) {
@@ -592,6 +606,8 @@ CRITICAL: Never respond with email content without first calling gmail_read_mess
       },
     });
 
+    // Read the reply to its end even when the browser stops reading.
+    result.consumeStream();
     return result.toUIMessageStreamResponse();
   } catch (err: any) {
     await mcpClient?.close();

@@ -145,8 +145,8 @@ describe("one user's data", () => {
     expect(await conversations.renameConversation(c._id, bob, "x")).toBeNull();
     await conversations.appendTurn(c._id, bob, turn("x"));
     await conversations.deleteConversation(c._id, bob);
-    expect(await conversations.isOthersConversation(c._id, bob)).toBe(true);
-    expect(await conversations.isOthersConversation(c._id, alice)).toBe(false);
+    expect(await conversations.ownsConversation(c._id, bob)).toBe(false);
+    expect(await conversations.ownsConversation(c._id, alice)).toBe(true);
     expect(await tones.getTone(t._id, bob)).toBeNull();
     expect(await tones.getActiveTone(bob)).toBeNull();
     expect(await tones.updateTone(t._id, bob, toneInput("x"))).toBeNull();

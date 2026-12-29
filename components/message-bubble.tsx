@@ -8,6 +8,7 @@ import remarkGfm from "remark-gfm";
 import EmailCard, { parseEmailFromText } from "./email-card";
 import DocumentCard, { parseDocumentFromText, isDocumentInProgress } from "./document-card";
 import type { PreviewFile } from "./file-preview-panel";
+import { isInlineImage } from "@/lib/inline-images";
 
 // hljs languages supported by react-syntax-highlighter
 const HLJS_LANGUAGES = new Set([
@@ -226,7 +227,7 @@ function GmailAttachment({
   attachment: GmailAttachmentResult;
   onFilePreview?: (file: PreviewFile) => void;
 }) {
-  const isImage = attachment.mimeType.startsWith("image/");
+  const isImage = isInlineImage(attachment.mimeType);
   const isPdf = attachment.mimeType === "application/pdf" || attachment.filename.endsWith(".pdf");
   const canPreview = isImage || isPdf;
   const ext = attachment.filename.split(".").pop()?.toUpperCase() ?? "FILE";
@@ -274,7 +275,7 @@ function GmailAttachmentGroup({
   const [open, setOpen] = useState(attachments.length <= 2);
 
   // Single image — show inline preview
-  if (attachments.length === 1 && attachments[0].mimeType.startsWith("image/")) {
+  if (attachments.length === 1 && isInlineImage(attachments[0].mimeType)) {
     const att = attachments[0];
     return (
       <div className="mb-2 max-w-sm">

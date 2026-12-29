@@ -518,9 +518,13 @@ describe("gmail", () => {
           : { email: "alice@example.com" },
       );
     fakes.fetch = google;
+    const connect = await (await import("@/app/api/gmail/connect/route")).GET();
+    const state = new URL(connect.headers.get("location")!).searchParams.get("state");
     const { GET } = await import("@/app/api/gmail/callback/route");
     const back = await GET(
-      new NextRequest(`http://localhost:3000/api/gmail/callback?code=c&state=${encodeURIComponent(alice)}`),
+      new NextRequest(`http://localhost:3000/api/gmail/callback?code=c&state=${state}`, {
+        headers: { cookie: connect.headers.get("set-cookie")!.split(";")[0] },
+      }),
     );
     expect(back.headers.get("location")).toBe("http://localhost:3000/settings?gmailConnected=true");
 

@@ -64,10 +64,9 @@ export async function getConversationAsAdmin(id: string): Promise<Conversation |
   return row ?? null;
 }
 
-/** True when the conversation exists and belongs to someone else. */
-export async function isOthersConversation(id: string, userId: string): Promise<boolean> {
-  const rows = await getSql()`
-    SELECT 1 FROM conversations WHERE id = ${id} AND user_id IS DISTINCT FROM ${userId}`;
+export async function ownsConversation(id: unknown, userId: string): Promise<boolean> {
+  if (typeof id !== "string") return false;
+  const rows = await getSql()`SELECT 1 FROM conversations WHERE id = ${id} AND user_id = ${userId}`;
   return rows.length > 0;
 }
 

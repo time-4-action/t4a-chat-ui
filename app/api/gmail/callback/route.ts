@@ -1,12 +1,20 @@
 import { auth0 } from "@/lib/auth";
 import { saveGmailToken } from "@/models/user-gmail";
 import { encrypt } from "@/lib/gmail-crypto";
+import { isValidState, STATE_COOKIE, STATE_COOKIE_OPTIONS } from "@/lib/gmail-state";
 import { NextRequest, NextResponse } from "next/server";
 
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo";
 
 export async function GET(req: NextRequest) {
+  const res = await handleCallback(req);
+  // One use, whatever the outcome.
+  res.cookies.set(STATE_COOKIE, "", { ...STATE_COOKIE_OPTIONS, maxAge: 0 });
+  return res;
+}
+
+async function handleCallback(req: NextRequest): Promise<NextResponse> {
   const session = await auth0.getSession();
   if (!session) return NextResponse.redirect(new URL("/auth/login", req.url));
 
@@ -20,8 +28,8 @@ export async function GET(req: NextRequest) {
     return NextResponse.redirect(new URL("/settings?gmailError=access_denied", req.url));
   }
 
-  // Verify state matches current user (CSRF protection)
-  if (!code || state !== session.user.sub) {
+  // Verify this browser and user started the flow (CSRF protection)
+  if (!code || !isValidState(state, req.cookies.get(STATE_COOKIE)?.value, session.user.sub)) {
     return NextResponse.redirect(new URL("/settings?gmailError=invalid_state", req.url));
   }
 
