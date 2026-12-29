@@ -22,10 +22,8 @@ export async function listUsage(userId: string): Promise<UserUsage[]> {
 /**
  * Adds one step of a reply to the user's usage and to the spending limit's
  * current window, both or neither, and only once per step id. The additions
- * happen in the database, so replies that finish together are all counted.
- *
- * One statement and not begin(): when the connection breaks in the middle of a
- * transaction, postgres.js throws outside of our reach.
+ * happen in the database, so replies that finish together are all counted. One
+ * statement, so it is stored whole or not at all, and can be repeated.
  */
 export async function recordUsage(userId: string, stepId: string, u: UserUsage): Promise<void> {
   await getSql()`

@@ -11,6 +11,8 @@ export async function openProxy(databaseUrl: string) {
     url: "",
     /** Break the connection instead of passing on the next answer that has this in it. */
     loseAnswer: null as string | null,
+    /** Break the connection in the middle of the next long answer. */
+    cutLongAnswer: false,
     /** Keep every connection open but pass nothing on. Those opened meanwhile stay dead. */
     silent: false,
     async up() {
@@ -30,15 +32,23 @@ export async function openProxy(databaseUrl: string) {
           if (proxy.loseAnswer && d.includes(proxy.loseAnswer)) {
             proxy.loseAnswer = null;
             close();
+          } else if (proxy.cutLongAnswer && d.length > 16_384) {
+            proxy.cutLongAnswer = false;
+            dead = true;
+            client.end(d.subarray(0, d.length / 2), close);
           } else client.write(d);
         });
       });
       await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
       port = (server.address() as { port: number }).port;
     },
+    /** Break every connection, wherever it is in an answer. New ones work. */
+    cut() {
+      for (const s of sockets) s.destroy();
+    },
     async down() {
       const closed = new Promise((resolve) => server.close(resolve));
-      for (const s of sockets) s.destroy();
+      proxy.cut();
       await closed;
     },
   };

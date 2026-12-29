@@ -2,6 +2,9 @@
 
 PostgreSQL 18, with plain SQL through the [`postgres`](https://github.com/porsager/postgres) package. No ORM.
 
+`postgres` is pinned to 4.4.0. Never go back to 3.4: after a lost connection it gave wrong rows back.
+`tests/large.test.ts` and `tests/outage.test.ts` show whether an upgrade is safe.
+
 ---
 
 ## Connection and migrations
@@ -91,8 +94,9 @@ AES-256-GCM encrypted by `lib/gmail-crypto.ts`, with its `iv` and `auth_tag`; ne
 - A reply is paid for, so the chat route saves it with `retryWrite()`: about 30 seconds of new attempts while
   Postgres does not answer, then one line in the log. The connection can also break after the write was stored,
   so such a write carries an id and does nothing the second time.
-- No `begin()` while serving requests: when the connection breaks in the middle of a transaction, postgres.js
-  (3.4) throws where nothing can catch it. Use one statement with `WITH`.
+- Prefer one statement (with `WITH`) to `begin()` for such a write: it is stored whole or not at all.
+- The server decides the type of a parameter. Cast one that the query doesn't type, such as
+  `${date}::timestamptz` in a select list, and use only `timestamptz` columns.
 - Text from users, models and tools goes through `text()`, `cleanText()` or `cleanJson()`: Postgres refuses
   the NUL character, and jsonb also refuses half of an emoji.
 

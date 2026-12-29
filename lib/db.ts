@@ -21,8 +21,7 @@ export function connect(url: string, max = 10, statementSeconds = 10) {
     // After an outage, try again at once instead of backing off for up to 20 s.
     backoff: () => 0.5,
     connection: { TimeZone: "UTC", statement_timeout: statementSeconds * 1000 },
-    // Not in the types of postgres.js, but in its README.
-    ...{ socket: (o: { host: string[]; port: number[] }) => openSocket(o.host[0], o.port[0], statementSeconds + 5) },
+    socket: (_options, host, port) => openSocket(host, port, statementSeconds + 5),
     onnotice: () => {},
     // Token counters are bigint; they come back as numbers, not strings.
     types: {
@@ -32,11 +31,11 @@ export function connect(url: string, max = 10, statementSeconds = 10) {
 }
 
 function openSocket(host: string, port: number, silentSeconds: number): net.Socket {
-  const socket = net.connect({ host, port });
+  const socket = net.connect({ host, port, noDelay: true });
   socket.setTimeout(silentSeconds * 1000, () => {
     socket.destroy(Object.assign(new Error(`the database did not answer for ${silentSeconds} s`), { code: "ETIMEDOUT" }));
   });
-  return Object.assign(socket, { host, port }); // postgres.js names them in its errors
+  return socket;
 }
 
 function databaseUrl(): string {
@@ -213,7 +212,7 @@ const AWAY = new Set([
   // postgres.js
   "CONNECTION_CLOSED", "CONNECTION_DESTROYED", "CONNECT_TIMEOUT",
   // Node
-  "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EAI_AGAIN",
+  "ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "EPIPE", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EAI_AGAIN",
   // Postgres: shutting down, crashed, starting, too many connections, statement took too long
   "57P01", "57P02", "57P03", "53300", "57014",
 ]);

@@ -310,6 +310,17 @@ describe("memory", () => {
 });
 
 describe("chat", () => {
+  it("stores a question and a reply with NUL characters, without them", async () => {
+    const id = await newConversation();
+    fakes.reply = { ...fakes.reply, text: "an\u0000swer" };
+    await say(id, [user("quest\u0000ion")]);
+    const { json } = await getConversation(id);
+    expect(json.title).toBe("question");
+    expect(json.messages.map((m: Json) => m.content)).toEqual(["question", "answer"]);
+    expect(json.messages.map((m: Json) => m.parts.at(-1).text)).toEqual(["question", "answer"]);
+    expect((await call((await usage()).GET)).json).toHaveLength(1);
+  });
+
   it("stores the turn, its cost and its tokens", async () => {
     const id = await newConversation();
     const image = { type: "file", mediaType: "image/png", filename: "a.png", url: "data:image/png;base64,iVBORw0KGgo=" };
