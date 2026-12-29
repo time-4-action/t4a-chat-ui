@@ -16,7 +16,7 @@ Welcome to the time-4-action AI documentation. This guide covers everything from
 | [MCP Tools Reference](mcp-tools-reference.md) | Complete tool catalog with parameters and permissions |
 | [Gmail Integration](gmail-integration.md) | Google OAuth setup, token management, security model |
 | [Roles & Permissions](roles-and-permissions.md) | Role definitions and full permission matrix |
-| [Database](database.md) | MongoDB collections, Mongoose schemas, indexes |
+| [Database](database.md) | Postgres tables, migrations, tests |
 | [Deployment](deployment.md) | Docker build, docker-compose, CI/CD, environment config |
 
 ---

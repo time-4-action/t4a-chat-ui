@@ -24,7 +24,7 @@ The core AI streaming engine. Receives messages, connects to Claude via Vercel A
 
 **Flow:**
 1. Authenticate user via Auth0 session
-2. Load conversation history from MongoDB
+2. Check that the conversation is the user's own, and their spending limit
 3. Connect to MCP server and fetch available tools
 4. Build personalized system prompt (preferences, memory, tone)
 5. Call `streamText()` with Claude + MCP tools
@@ -92,11 +92,11 @@ Redirects the user to Google OAuth consent screen with `gmail.readonly`, `gmail.
 
 ### GET `/api/gmail/callback`
 
-Handles the OAuth callback from Google. Exchanges the authorization code for tokens, encrypts the refresh token with AES-256-GCM, and stores it in MongoDB.
+Handles the OAuth callback from Google. Exchanges the authorization code for tokens, encrypts the refresh token with AES-256-GCM, and stores it in Postgres.
 
 ### DELETE `/api/gmail/disconnect`
 
-Revokes the Google token and deletes the encrypted token from MongoDB.
+Revokes the Google token and deletes the encrypted token from Postgres.
 
 ### GET `/api/gmail/status`
 
@@ -175,7 +175,7 @@ Chat area layout with sidebar. Handles responsive sidebar toggle.
 
 ### `app/chat/[id]/page.tsx` — ConversationPage
 
-Loads a conversation from MongoDB with ownership check. Converts stored messages to `UIMessage[]` format (including file attachments) and renders `ChatWindow`.
+Loads a conversation from Postgres with ownership check. Converts stored messages to `UIMessage[]` format (including file attachments) and renders `ChatWindow`.
 
 ### `app/settings/page.tsx`
 
@@ -224,9 +224,9 @@ Left sidebar with conversation history grouped by date (Today, Yesterday, Previo
 
 Auth0Client singleton with `openid profile email offline_access` scopes and MCP audience.
 
-### `lib/mongodb.ts`
+### `lib/db.ts`
 
-Mongoose connection cache. Reuses existing connections in dev mode to prevent duplicate connections during hot reload.
+The Postgres pool (reused across hot reloads), the schema migrations that `instrumentation.ts` applies at boot, and the helpers that make text safe for Postgres. See [Database](database.md).
 
 ### `lib/models.ts`
 

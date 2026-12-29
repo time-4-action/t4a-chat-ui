@@ -177,7 +177,7 @@ Unrestricted access. Bypasses all permission checks on the MCP server.
 |-------|-------|----------------|
 | **Middleware** | `proxy.ts` | User has `ai` role in ID token |
 | **API routes** | All `app/api/*/route.ts` | Valid Auth0 session exists |
-| **Data isolation** | MongoDB queries | `userId === session.user.sub` |
+| **Data isolation** | Database queries (`models/*`) | `userId === session.user.sub` |
 | **Tool permissions** | MCP server | JWT `permissions` claim per tool |
 
 ---

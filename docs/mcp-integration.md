@@ -96,7 +96,7 @@ MCP clients are created per-request and closed in `onFinish`:
 ```typescript
 onFinish: async () => {
   await mcpClient?.close();
-  // save to MongoDB, update memory, track usage
+  // save to Postgres, update memory, track usage
 }
 ```
 

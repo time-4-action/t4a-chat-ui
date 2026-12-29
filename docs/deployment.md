@@ -60,7 +60,8 @@ CMD ["node", "server.js"]
 `.github/workflows/deploy.yml` (workflow `ci`) runs `check` → `deploy` → `verify`.
 
 **check** runs on every pull request and every push to `main`: `npm ci`,
-`npm run typecheck` and `npm run build`. `npm run lint` is not
+`npm run typecheck`, `npm test` (against Postgres 18 and MongoDB 4.4 service
+containers, the latter for the copy script) and `npm run build`. `npm run lint` is not
 part of the check yet: the code has pre-existing lint errors (mostly
 `no-explicit-any`) to clear first. A newer push to a pull
 request cancels its running check; runs on `main` are queued, so pushes deploy
@@ -87,8 +88,9 @@ the run. **verify** then requests `/healthz` on the public URL
 repository variable).
 
 `/healthz` (`app/healthz/route.ts`) is excluded from the auth proxy
-(`proxy.ts`) and does not touch MongoDB, so a database outage never triggers a
-rollback.
+(`proxy.ts`) and does not ask the database. The server applies its schema
+migrations before it starts to answer, though: with `DATABASE_URL` missing, the
+database unreachable or a migration failing it stops, and the deploy rolls back.
 
 The deploy only swaps images. `.env.local` and `docker-compose.yaml` on the
 server are edited by hand; the server copy of the compose file is
@@ -131,7 +133,7 @@ The server's `docker-compose.yaml` must be `deploy/docker-compose.yaml`. A copy
 with a `build:` section or a fixed `image:` tag ignores `APP_IMAGE`, so every
 deploy would fail its `APP_VERSION` check and roll back. `.env.local` sits
 beside it and holds the runtime secrets (`ANTHROPIC_API_KEY`, `AUTH0_*`,
-`MONGODB_URI`, …). The service keeps the name `ai-agent-ui`, so the first
+`DATABASE_URL`, …). The service keeps the name `ai-agent-ui`, so the first
 deploy takes over the container that was started by hand.
 
 ### Dependency updates
@@ -154,7 +156,7 @@ uses that image.
 
 ```bash
 ANTHROPIC_API_KEY=sk-ant-...
-MONGODB_URI=mongodb+srv://...
+DATABASE_URL=postgres://...
 AUTH0_SECRET=<64+ char random string>
 AUTH0_BASE_URL=https://chat.time-4-action.com
 AUTH0_ISSUER_BASE_URL=https://time-4-action.eu.auth0.com
@@ -203,7 +205,7 @@ const nextConfig = {
 - [ ] All required environment variables set
 - [ ] `AUTH0_BASE_URL` points to the production domain
 - [ ] Auth0 callback URL includes production domain (`https://your-domain.com/auth/callback`)
-- [ ] MongoDB IP whitelist includes the server's IP
+- [ ] The container can reach Postgres (`DATABASE_URL`, `db` network)
 - [ ] MCP server reachable from the container
 - [ ] `NEXT_PUBLIC_*` vars provided at build time
 - [ ] GitHub secrets, variables and `production` environment set (see CI/CD)
@@ -217,7 +219,7 @@ const nextConfig = {
 
 ### Health Checks
 
-- **Liveness:** `GET /healthz` returns `ok` (no auth, no MongoDB)
+- **Liveness:** `GET /healthz` returns `ok` (no auth, no database)
 - **App:** `GET /` should redirect to `/chat` (200 after auth)
 - **MCP:** `GET /api/mcp/status` returns MCP server connectivity
 - **Gmail:** `GET /api/gmail/status` returns per-user Gmail connection status
@@ -235,7 +237,7 @@ The application logs key events to stdout:
 
 ### Cost Monitoring
 
-Per-user costs are tracked in the `userusages` collection. Query via `/api/usage` or directly in MongoDB. Configurable limits can be set per user via the `userlimits` collection.
+Per-user costs are tracked in the `user_usage` table. Query via `/api/usage` or directly in Postgres. Limits are set per user in `user_limits`, by t4a-admin.
 
 ## Production on t4a (since 2026-11-06)
 
@@ -246,7 +248,7 @@ Where this document says `/data/stack/apps/time-4-action/chat` or nginx, that wa
 - `/srv/chat` (owned by `deploy`) holds `docker-compose.yaml` (= `deploy/docker-compose.t4a.yaml` in this repo: Traefik labels,
   loopback port 3003 for the deploy's health check) and `.env.local`. Traefik (`/srv/edge`) routes `chat.time-4-action.com`
   here, behind Cloudflare.
-- MongoDB is t4a's shared one (`/srv/mongo`): `MONGODB_URI` is `mongodb://t4a-chat:...@mongo:27017/t4a?authSource=t4a`
+- Until the move below, the data is in t4a's shared MongoDB (`/srv/mongo`): `MONGODB_URI` is `mongodb://t4a-chat:...@mongo:27017/t4a?authSource=t4a`
   (this app's own user, `readWrite` on `t4a`). The container joins the external `mongo` network.
 - No host networking any more (it was only there so MongoDB saw t2's IP).
 - **The running image is still the old Docker Hub `time4action/t4a-chat-ui:latest` (built 2026-04-29)**, moved
@@ -263,3 +265,40 @@ Where this document says `/data/stack/apps/time-4-action/chat` or nginx, that wa
   `production.time-4-action.com`, overriding the `*` wildcard that still points at t2). About 4 minutes down.
   The t2 containers are stopped, not removed. To go back: delete the DNS record(s), the four settings above,
   copy the `t4a` database back, then `docker compose start` on t2 (for all four apps together).
+
+## Move from MongoDB to Postgres (T4A-6)
+
+The app stops for a few minutes: from step 4 until the deploy in step 6 is done. t4a-admin reads
+this database too (its `CHAT_DATABASE_URL`), so release it together with this app.
+
+1. Create the database: `ssh t4a sh /srv/postgres/new-app-db.sh t4a-chat`. Put the `DATABASE_URL` it
+   prints into `/srv/chat/.env.local` and leave `MONGODB_URI` there for now.
+2. Copy `deploy/docker-compose.t4a.yaml` to `/srv/chat/docker-compose.yaml` (it adds the `db` network).
+   Find the image that runs now with `docker compose images`; steps 3 to 5 and the way back use it:
+   `export APP_IMAGE=<that image>`.
+3. Build the copy script on your machine and put it on the server. It is one file and runs in the image
+   the server already has:
+   ```
+   npm ci && npm run build:copy && scp dist/copy-from-mongo.cjs t4a:/srv/chat/
+   ```
+   Rehearse while the app runs. This writes nothing:
+   ```
+   cd /srv/chat && docker compose run --rm --no-deps -v ./copy-from-mongo.cjs:/tmp/copy.cjs:ro \
+     ai-agent-ui node /tmp/copy.cjs --dry-run
+   ```
+   Read what it lists under "Missing or odd fields" and "Problems".
+4. Stop the app, so nobody writes to MongoDB any more: `docker compose stop ai-agent-ui`.
+5. Copy: the command of step 3 without `--dry-run`. It must end with `OK: every document is in Postgres`
+   (exit code 0) and equal counts for all seven collections.
+6. Merge the pull request and wait for the deploy. (The deploy finds no running container to go back to,
+   so if it fails, go back by hand as below.)
+7. Check: log in, open an old conversation, send a message, look at Settings (preferences, tones, memory,
+   usage, Gmail status).
+
+The way back: with `APP_IMAGE` from step 2 exported, `docker compose up -d`. MongoDB is untouched by the
+copy, but what users wrote after step 6 is only in Postgres. To try again later, run the copy with
+`--replace`, which empties the tables first.
+
+Once it has proved itself: remove `MONGODB_URI`, `copy-from-mongo.cjs` and the `mongo` network on the server,
+and `scripts/copy-from-mongo.ts`, `tests/copy.test.ts`, the `mongodb` and `esbuild` packages, `build:copy` and
+the MongoDB service in CI here.

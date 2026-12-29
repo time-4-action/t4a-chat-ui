@@ -10,7 +10,7 @@ export default defineConfig({
     setupFiles: ["tests/setup.ts"],
     maxWorkers: 4,
     minWorkers: 1,
-    testTimeout: 30_000,
+    testTimeout: 60_000,
     hookTimeout: 60_000,
   },
 });

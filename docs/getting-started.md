@@ -10,7 +10,7 @@ Step-by-step guide to set up the time-4-action AI chat application for local dev
 |-------------|---------|-------|
 | Node.js | 20+ | Required for Next.js 16 |
 | npm | 10+ | Comes with Node.js |
-| MongoDB | 7+ | Atlas (cloud) or local instance |
+| PostgreSQL | 18 | A local container is enough (step 4) |
 | Auth0 tenant | - | Free tier works for development |
 | Anthropic API key | - | [console.anthropic.com](https://console.anthropic.com/) |
 
@@ -34,8 +34,8 @@ Create `.env.local` in the project root:
 # ── Anthropic (required) ────────────────────────────
 ANTHROPIC_API_KEY=sk-ant-...
 
-# ── MongoDB (required) ──────────────────────────────
-MONGODB_URI=mongodb+srv://user:pass@cluster.mongodb.net/t4a-chat
+# ── Postgres (required) ─────────────────────────────
+DATABASE_URL=postgres://postgres:dev@127.0.0.1:5432/t4a-chat
 
 # ── Auth0 (required) ────────────────────────────────
 AUTH0_SECRET=<random 64+ character string>
@@ -106,14 +106,14 @@ See [Authentication](authentication.md) for the full Auth0 setup guide.
 
 ---
 
-## 4. MongoDB Setup
+## 4. Postgres Setup
 
-1. Create a MongoDB cluster (e.g., [MongoDB Atlas](https://www.mongodb.com/atlas))
-2. Create a database user with read/write access
-3. Whitelist your development IP
-4. Copy the connection string to `MONGODB_URI` in `.env.local`
+```bash
+docker run -d --name t4a-chat-pg -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=t4a-chat \
+  -p 127.0.0.1:5432:5432 postgres:18-alpine
+```
 
-Collections are created automatically on first use. See [Database](database.md) for schema details.
+The tables are created when the app starts. See [Database](database.md) for schema details.
 
 ---
 
@@ -133,7 +133,7 @@ Open [http://localhost:3000](http://localhost:3000). You'll be redirected to Aut
 - [ ] Post-Login Action deployed (injects roles into tokens)
 - [ ] `ai` role created and assigned to your user
 - [ ] `.env.local` configured with all required variables
-- [ ] MongoDB cluster running, IP whitelisted
+- [ ] Postgres running, `DATABASE_URL` set
 - [ ] `npm run dev` starts without errors
 - [ ] Login flow completes (Auth0 → redirect back to `/chat`)
 - [ ] Send a message — streaming response appears
@@ -148,7 +148,7 @@ Open [http://localhost:3000](http://localhost:3000). You'll be redirected to Aut
 |---------|-------|-----|
 | Redirect loop on login | Wrong callback URL | Set to `/auth/callback` (not `/api/auth/callback`) |
 | `[MCP] token is opaque` | Missing `AUTH0_MCP_AUDIENCE` | Set the env var, then log out and back in |
-| MongoDB connection fails | IP not whitelisted | Add your IP to Atlas Network Access |
+| Server stops at start with `DATABASE_URL not set` or `ECONNREFUSED` | No database | Start Postgres and check `DATABASE_URL` |
 | MCP tools missing | MCP server unreachable | Chat works without tools — check `MCP_SERVER_URL` |
 | `proxy.ts` not working | Wrong export name | Function must be `export async function proxy()` |
 
@@ -158,6 +158,7 @@ Open [http://localhost:3000](http://localhost:3000). You'll be redirected to Aut
 
 ```bash
 npm run dev      # Start development server
+npm test         # Tests; they need Postgres and MongoDB containers, see docs/database.md
 npm run build    # Production build
 npm run start    # Start production server
 npm run lint     # Run ESLint
