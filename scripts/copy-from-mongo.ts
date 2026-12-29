@@ -11,11 +11,13 @@
 // after stopping it: the second run only writes what changed in between.
 //
 // After go-live that would undo what people did, so it refuses to run once the
-// app has started on this Postgres, or when it finds rows it did not copy.
+// app has started on this Postgres, or when a table is not as the last copy
+// left it.
 //   --dry-run     do everything, then roll back
 //   --overwrite   run anyway. Whatever the app wrote to Postgres is lost: only
-//                 for a new try after going back to MongoDB, with the app that
-//                 uses Postgres stopped.
+//                 for a new try after going back to MongoDB. Refused while the
+//                 app runs on this Postgres. Once the app has started here,
+//                 every later copy needs it again.
 //
 // It ends with the counts and exits 1 when a document did not arrive exactly
 // once. The report names collections, ids and fields, never contents.
@@ -277,19 +279,38 @@ const BATCH = 20;
 
 /** Why Postgres must not be made equal to MongoDB any more, if so. */
 async function inUse(tx: Tx): Promise<string | null> {
-  const events = await tx<{ event: string; at: Date }[]>`SELECT event, at FROM data_move`;
-  const at = (event: string) => events.find((e) => e.event === event)?.at;
-  if (at("in_use")) return `the app has run on this Postgres since ${at("in_use")!.toISOString()}`;
-  const copied = at("copied");
+  const [app] = await tx<{ at: Date }[]>`SELECT at FROM data_move WHERE event = 'in_use'`;
+  if (app) return `the app has run on this Postgres since ${app.at.toISOString()}`;
+  const [copied] = await tx<{ hashes: Record<string, string> }[]>`SELECT hashes FROM data_move WHERE event = 'copied'`;
+  const now = await hashes(tx);
   for (const { table } of COPIES) {
-    if (!copied) {
-      if ((await tx`SELECT 1 FROM ${tx(table)} LIMIT 1`).length) return `${table} has rows this script did not copy`;
-    } else if (table !== "user_usage") {
-      const newer = await tx`SELECT 1 FROM ${tx(table)} WHERE updated_at > ${copied} LIMIT 1`;
-      if (newer.length) return `${table} has rows newer than the last copy`;
+    if (now[table] !== (copied ? copied.hashes[table] : "")) {
+      return copied ? `${table} was changed after the last copy` : `${table} has rows this script did not copy`;
     }
   }
   return null;
+}
+
+/** One hash over all rows of each table, "" for an empty one. */
+async function hashes(tx: Tx): Promise<Record<string, string>> {
+  const all: Record<string, string> = {};
+  for (const { table } of COPIES) {
+    const [{ hash }] = await tx<{ hash: string }[]>`
+      SELECT coalesce(md5(string_agg(row, '' ORDER BY row)), '') AS hash
+      FROM (SELECT md5(t::text) AS row FROM ${tx(table)} t) rows`;
+    all[table] = hash;
+  }
+  return all;
+}
+
+/** The app gives a sign of life every minute. */
+async function refuseWhileRunning(tx: Tx): Promise<void> {
+  const [seen] = await tx<{ seconds: number }[]>`
+    SELECT extract(epoch FROM now() - at)::int AS seconds FROM data_move
+    WHERE event = 'seen' AND at > now() - interval '3 minutes'`;
+  if (seen) {
+    throw new Error(`the app ran on this Postgres ${seen.seconds} s ago. Stop it and try again 3 minutes later`);
+  }
 }
 
 async function main(): Promise<boolean> {
@@ -301,7 +322,7 @@ async function main(): Promise<boolean> {
   if (!MONGODB_URI || !DATABASE_URL) throw new Error("set MONGODB_URI (the old database) and DATABASE_URL (the new one)");
 
   const mongo = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 10_000 });
-  const sql = connect(DATABASE_URL, 1);
+  const sql = connect(DATABASE_URL, 1, 600);
   const problems: string[] = [];
   let failedBatches = 0;
   const counts: { collection: string; documents: number; table: string; rows: number; written: number }[] = [];
@@ -309,7 +330,7 @@ async function main(): Promise<boolean> {
   const copy = async (tx: Tx) => {
     await applyMigrations(tx);
     if (args.includes("--overwrite")) {
-      await tx`DELETE FROM data_move`;
+      await refuseWhileRunning(tx);
     } else {
       const reason = await inUse(tx);
       if (reason) throw new Error(`${reason}. Copying would undo what was done there; see --overwrite`);
@@ -376,8 +397,8 @@ async function main(): Promise<boolean> {
       if (documents !== rows) problems.push(`${collection}: ${documents} documents but ${rows} rows in ${table}`);
     }
     await tx`
-      INSERT INTO data_move (event, at) VALUES ('copied', clock_timestamp())
-      ON CONFLICT (event) DO UPDATE SET at = excluded.at`;
+      INSERT INTO data_move (event, at, hashes) VALUES ('copied', clock_timestamp(), ${tx.json(await hashes(tx))})
+      ON CONFLICT (event) DO UPDATE SET at = excluded.at, hashes = excluded.hashes`;
     if (dryRun) throw new DryRun();
   };
 

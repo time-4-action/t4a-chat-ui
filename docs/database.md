@@ -6,7 +6,9 @@ PostgreSQL 18, with plain SQL through the [`postgres`](https://github.com/porsag
 
 ## Connection and migrations
 
-`lib/db.ts` holds one pool per process (10 connections, UTC) from `DATABASE_URL`.
+`lib/db.ts` holds one pool per process (10 connections, UTC) from `DATABASE_URL`. When Postgres does not answer, a
+request fails in seconds: 5 s for a new connection, 10 s for a statement, and a connection that stays silent for 15 s
+is dropped. Migrations and the copy script get 10 minutes.
 
 The schema is the `MIGRATIONS` list in the same file. `instrumentation.ts` applies what is missing when the
 server starts, in one transaction and under an advisory lock, so two processes may start together. A failed
@@ -25,8 +27,8 @@ migration stops the server. To change the schema, append an entry; never edit on
 | `user_memories` | `models/user-memory.ts` | Persistent AI memory |
 | `user_tones` | `models/user-tone.ts` | Custom writing tone profiles |
 | `user_gmail` | `models/user-gmail.ts` | Encrypted Gmail tokens |
-| `counted_steps` | `models/user-usage.ts` | Ids of model steps already counted, kept for a day or more |
-| `data_move` | `lib/db.ts` | When the data was copied from MongoDB and when the app first started here |
+| `counted_steps` | `models/user-usage.ts` | Ids of model steps already counted, kept for a day (cleaned every hour) |
+| `data_move` | `lib/db.ts` | The last copy from MongoDB, when the app first started here, and when it last ran |
 
 `user_id` is always the Auth0 user `sub`. Ids are 24 hex characters: those from MongoDB were kept, and new
 ones (`newId()`) look the same.
@@ -87,7 +89,7 @@ AES-256-GCM encrypted by `lib/gmail-crypto.ts`, with its `iv` and `auth_tag`; ne
 - Counters are added to in the database (`x = x + $1`) and messages appended with `||`, in one statement, so
   replies that finish at the same time are all counted.
 - A reply is paid for, so the chat route saves it with `retryWrite()`: about 30 seconds of new attempts while
-  Postgres can't be reached, then one line in the log. The connection can also break after the write was stored,
+  Postgres does not answer, then one line in the log. The connection can also break after the write was stored,
   so such a write carries an id and does nothing the second time.
 - No `begin()` while serving requests: when the connection breaks in the middle of a transaction, postgres.js
   (3.4) throws where nothing can catch it. Use one statement with `WITH`.

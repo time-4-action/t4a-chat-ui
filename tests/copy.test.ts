@@ -272,15 +272,36 @@ describe("copy-from-mongo", () => {
       expect(await sql`SELECT 1 FROM conversations`).toHaveLength(0);
     }
 
+    // Not even --overwrite may take the data from under a running app.
+    const running = await run("--overwrite");
+    expect(running.code).toBe(1);
+    expect(running.out).toContain("nothing was written: the app ran on this Postgres");
+    expect(await sql`SELECT 1 FROM conversations`).toHaveLength(0);
+
+    await sql`UPDATE data_move SET at = now() - interval '4 minutes' WHERE event = 'seen'`; // stopped a while ago
     expect((await run("--overwrite", "--dry-run")).code).toBe(0);
     expect(await sql`SELECT 1 FROM conversations`).toHaveLength(0);
     expect((await run("--overwrite")).code).toBe(0);
     expect(await sql`SELECT 1 FROM conversations`).toHaveLength(1);
-    // From here it is a first copy again.
-    expect((await run()).code).toBe(0);
+
+    // That does not make a plain copy acceptable: the app may have been used again.
+    await sql`DELETE FROM conversations`;
+    const plain = await run();
+    expect(plain.code).toBe(1);
+    expect(plain.out).toContain("the app has run on this Postgres since");
+    expect(await sql`SELECT 1 FROM conversations`).toHaveLength(0);
   });
 
-  it("refuses when Postgres holds rows it did not copy or newer ones", async () => {
+  it("does not mind a date in the future", async () => {
+    await seedAll();
+    await db.collection("conversations").insertOne(conversation({ updatedAt: new Date("2031-01-01") }));
+    expect((await run()).code).toBe(0);
+    const { code, out } = await run();
+    expect(code).toBe(0);
+    expect(out).toContain("conversations 2 -> conversations 2 (0 written) ok");
+  });
+
+  it("refuses when Postgres holds rows it did not copy or changed ones", async () => {
     await seedAll();
     await sql.begin(applyMigrations);
     await sql`INSERT INTO conversations (id, user_id) VALUES ('other', ${ALICE})`;
@@ -290,11 +311,18 @@ describe("copy-from-mongo", () => {
     await sql`DELETE FROM conversations`;
     expect((await run()).code).toBe(0);
 
-    await sql`UPDATE user_limits SET limit_usd = 50, updated_at = now()`; // as t4a-admin does
-    const second = await run();
-    expect(second.code).toBe(1);
-    expect(second.out).toContain("user_limits has rows newer than the last copy");
-    expect((await sql`SELECT limit_usd FROM user_limits`)[0].limit_usd).toBe(50);
+    for (const [table, change] of [
+      ["user_limits", () => sql`UPDATE user_limits SET limit_usd = 50`],
+      ["user_usage", () => sql`UPDATE user_usage SET output_tokens = output_tokens + 1`],
+      ["conversations", () => sql`DELETE FROM conversations`],
+    ] as const) {
+      await change();
+      const { code, out } = await run();
+      expect(code).toBe(1);
+      expect(out).toContain(`${table} was changed after the last copy`);
+      expect((await run("--overwrite")).code).toBe(0);
+      expect((await run()).code).toBe(0); // the app never ran here, so this is a first copy again
+    }
   });
 
   it("refuses a mistyped option before touching anything", async () => {

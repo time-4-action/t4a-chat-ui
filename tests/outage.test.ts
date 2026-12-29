@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { connect, errorLine, getSql, migrate, retryWrite, type Sql } from "@/lib/db";
+import { connect, errorLine, forgetOldSteps, getSql, migrate, retryWrite, type Sql } from "@/lib/db";
 import { calculateRequestCost } from "@/lib/models";
 import { fakes, loginAs } from "./helpers/fakes";
 import { openProxy } from "./helpers/proxy";
@@ -71,6 +71,42 @@ describe("a reply that finishes while Postgres is away", () => {
     await expectCountedOnce();
   });
 
+  it("is saved, and other requests fail in seconds, when Postgres only goes silent", async () => {
+    let list: Promise<unknown> = Promise.resolve();
+    let took = 0;
+    fakes.beforeReplyEnds = async () => {
+      proxy.silent = true;
+      const start = Date.now();
+      const { GET } = await import("@/app/api/conversations/route");
+      list = GET().then(() => "answered", () => "failed").finally(() => (took = Date.now() - start));
+      setTimeout(() => (proxy.silent = false), 12_000);
+    };
+    const { id } = await say();
+    expect(await list).toBe("failed");
+    expect(took).toBeLessThan(20_000);
+    await expectStoredOnce(id);
+    await expectCountedOnce();
+  });
+
+  it("is counted once when the write had to wait longer than a statement may take", async () => {
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let lock: Promise<unknown> = Promise.resolve();
+    fakes.beforeReplyEnds = () =>
+      new Promise((locked) => {
+        lock = sql.begin(async (tx) => {
+          await tx`SELECT 1 FROM user_limits WHERE user_id = ${alice} FOR UPDATE`;
+          locked();
+          await held;
+        });
+        setTimeout(release, 11_500);
+      });
+    const { id } = await say();
+    await lock;
+    await expectStoredOnce(id);
+    await expectCountedOnce();
+  });
+
   // The write is stored, but the connection breaks before the app hears of it.
   it("counts its usage once when the answer to that write is lost", async () => {
     fakes.beforeReplyEnds = async () => void (proxy.loseAnswer = "UPDATE 1\0");
@@ -87,17 +123,32 @@ describe("a reply that finishes while Postgres is away", () => {
     await expectStoredOnce(id);
   });
 
-  it("leaves one line in the log, without contents, when it can't be saved", async () => {
+  it("leaves one line per write in the log, without contents, when it can't be saved", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    fakes.beforeReplyEnds = async () => void (await sql`ALTER TABLE conversations RENAME TO away`);
+    fakes.beforeReplyEnds = async () => {
+      await sql`ALTER TABLE conversations RENAME TO away`;
+      await sql`ALTER TABLE counted_steps RENAME TO away2`;
+    };
     try {
       const { id } = await say();
       const lines = log.mock.calls.map((c) => c.join(" ")).filter((l) => l.startsWith("[chat]"));
-      expect(lines).toEqual([`[chat] a reply in conversation ${id} not saved: 42P01 relation "conversations" does not exist`]);
+      expect(lines.sort()).toEqual([
+        `[chat] a reply in conversation ${id} not saved: 42P01 relation "conversations" does not exist`,
+        `[chat] usage of one step of ${alice} (${cost} USD) not saved: 42P01 relation "counted_steps" does not exist`,
+      ]);
     } finally {
       await sql`ALTER TABLE away RENAME TO conversations`;
+      await sql`ALTER TABLE away2 RENAME TO counted_steps`;
       log.mockRestore();
     }
+  });
+});
+
+describe("counted steps", () => {
+  it("are forgotten after a day", async () => {
+    await sql`INSERT INTO counted_steps VALUES ('old', now() - interval '25 hours'), ('new', now() - interval '23 hours')`;
+    await forgetOldSteps();
+    expect((await sql`SELECT id FROM counted_steps WHERE id IN ('old', 'new')`).map((r) => r.id)).toEqual(["new"]);
   });
 });
 

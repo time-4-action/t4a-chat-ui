@@ -267,14 +267,14 @@ Where this document says `/data/stack/apps/time-4-action/chat` or nginx, that wa
 
 ## Move from MongoDB to Postgres (T4A-6)
 
-The data is copied twice: once while the old app runs, and again after it has stopped, which writes only what
-changed in between. The image is built and on the server before the stop. So the app is down from step 6 to
-step 8, about a minute.
+t4a-admin reads this database (its `CHAT_DATABASE_URL`) and sets the spending limits, so both apps move in the same
+window. **The order of the go-live, for both apps, is in t4a-admin's `docs/deployment.md`, "Moving from MongoDB to
+Postgres". Follow that one.** Here are the parts that belong to this app, in the order they are used.
 
-t4a-admin reads this database (its `CHAT_DATABASE_URL`) and sets the spending limits. Release it in the same
-window: a limit set in one database is not seen by an app on the other.
+The data is copied while the old app runs, and again after it has stopped, which writes only what changed in
+between. The image is built and on the server before the stop. So this app is down for about a minute.
 
-**Before** (nothing changes for users)
+### Preparation (nothing changes for users)
 
 1. Create the database: `ssh t4a sh /srv/postgres/new-app-db.sh t4a-chat`. Put the `DATABASE_URL` it prints
    into `/srv/chat/.env.local`. Leave `MONGODB_URI` there: the copy and the way back need it.
@@ -283,79 +283,98 @@ window: a limit set in one database is not seen by an app on the other.
    ```bash
    npm ci && npm run build:copy && scp dist/copy-from-mongo.cjs t4a:/srv/chat/
    ```
-3. On the server, in a shell that stays open until the end. The copy gets the two database addresses and
-   nothing else from `.env.local`; the label keeps Traefik from sending visitors to it. (Two `--network` need
-   Docker 25 or newer.)
+3. On the server, keep the name of the image that runs now, for the way back. Once, before anything else, and
+   never again: later it would be the new image.
 
    ```bash
    cd /srv/chat
-   docker inspect --format '{{.Config.Image}}' $(docker compose ps -q ai-agent-ui) | tee previous-image
-   val() { sed -n "s/^$1=//p" .env.local | tail -n 1 | tr -d '\r' | sed -E "s/^(['\"])(.*)\1\$/\2/"; }
-   copy() {
-     MONGODB_URI=$(val MONGODB_URI) DATABASE_URL=$(val DATABASE_URL) \
-     docker run --rm -l traefik.enable=false --network db --network mongo -e MONGODB_URI -e DATABASE_URL \
-       -v "$PWD/copy-from-mongo.cjs:/tmp/copy.cjs:ro" "$(cat previous-image)" node /tmp/copy.cjs "$@"; echo "exit $?"
-   }
-   copy --dry-run
+   [ -s previous-image ] || docker inspect --format '{{.Config.Image}}' $(docker compose ps -q ai-agent-ui) > previous-image
+   cat previous-image   # one image, with a commit SHA
    ```
-
-   The second line prints the image that runs now, with a commit SHA, and keeps it for the way back. Read what
-   the dry run lists under "Missing or odd fields" and "Problems". Then the first copy: `copy`. It must end with
-   `OK: every document is in Postgres` and `exit 0`. It also creates the tables, so t4a-admin's role can get its
-   rights on them now (see t4a-admin's docs).
 4. `cp docker-compose.yaml docker-compose.mongo.yaml`, then save `deploy/docker-compose.t4a.yaml` as
    `docker-compose.yaml` (it adds the `db` network). The running container does not notice.
-5. `touch hold-deploy`, then merge. CI checks, builds and pulls the image, and waits. It is on the server when
-   this returns:
 
-   ```bash
-   until docker image inspect ghcr.io/time-4-action/t4a-chat-ui:<merge commit> >/dev/null 2>&1; do sleep 2; done
-   ```
+### The copy
 
-   From here CI waits 10 minutes.
+In a shell on the server that stays open until the end. The copy gets the two database addresses and nothing else
+from `.env.local`; the label keeps Traefik from sending visitors to it. (Two `--network` need Docker 25 or newer.)
 
-**The switch**
+```bash
+cd /srv/chat
+val() { sed -n "s/^$1=//p" .env.local | tail -n 1 | tr -d '\r' | sed -E "s/^(['\"])(.*)\1\$/\2/"; }
+copy() {
+  MONGODB_URI=$(val MONGODB_URI) DATABASE_URL=$(val DATABASE_URL) \
+  docker run --rm -l traefik.enable=false --network db --network mongo -e MONGODB_URI -e DATABASE_URL \
+    -v "$PWD/copy-from-mongo.cjs:/tmp/copy.cjs:ro" "$(cat previous-image)" node /tmp/copy.cjs "$@"; echo "exit $?"
+}
+```
 
-6. Stop both apps, so nobody writes to MongoDB: `docker compose stop ai-agent-ui` here and
-   `docker compose stop t4a-admin` in `/srv/admin`.
-7. `copy`. It must again end with `OK` and `exit 0`, and the counts of all seven collections must be equal.
-8. `rm hold-deploy`. CI starts the new version within 5 seconds and checks it.
-9. Start the new t4a-admin as its own docs say. The old one must not come back: it would show old usage and
-   set limits that this app does not see.
-10. Check: log in, open an old conversation, send a message, look at Settings (preferences, tones, memory,
-    usage, Gmail status).
+- `copy --dry-run` writes nothing. Read what it lists under "Missing or odd fields" and "Problems".
+- Before the stop, `copy` twice. Both must end with `OK: every document is in Postgres` and `exit 0`. The second
+  one proves that the run after the stop will be accepted. The first one also creates the tables, so t4a-admin's
+  role can get its rights on them.
+- After both apps have stopped, `copy` once more. Again `OK` and `exit 0`, and equal counts for all seven
+  collections.
 
-**When a copy fails**
+When it fails:
 
 - `copy failed, nothing was written`: Postgres is as it was. The line says why.
 - `FAILED: n problem(s)`: the documents named there are not in Postgres, the others are. Correct them in
   MongoDB and run `copy` again, as often as needed.
-- In step 7, if it can't be solved in a few minutes, call it off: leave `hold-deploy` where it is, start both
-  old apps (`APP_IMAGE=$(cat previous-image) docker compose up -d ai-agent-ui` here, `docker compose start t4a-admin` in
-  `/srv/admin`) and go on with "After the way back". CI's run ends red without touching anything.
-- It refuses when the app has started on this Postgres (also when that deploy was rolled back), or when
-  Postgres has rows it did not copy: copying again would bring back what people have deleted and undo what
-  they have written. After a way back that is what you want, see below. Otherwise stop and look.
+- It refuses when the app has started on this Postgres (also when that deploy was rolled back), or when a table is
+  not as the last copy left it: copying would bring back what people have deleted and undo what they have written.
+  After a way back that is what you want, see there. Otherwise stop and look.
 
-**The way back**
+### The hold
 
-If the new version does not start, CI goes back to the old image by itself. By hand:
+`touch /srv/chat/hold-deploy` before the merge makes CI stop after it has pulled the image. Merge with a merge
+commit, not squash or rebase: the way back reverts it as one. The image is on the server when this returns:
+
+```bash
+until docker image inspect ghcr.io/time-4-action/t4a-chat-ui:<merge commit> >/dev/null 2>&1; do sleep 2; done
+```
+
+From here CI waits 10 minutes. After the last copy, `rm hold-deploy`: CI starts the new version within 5 seconds and
+checks it. Don't start a deploy by hand in between (no `docker compose up`, no re-run of a workflow).
+
+**When the 10 minutes run out**, CI ends red and touches nothing, so a stopped app stays down. If the last copy
+ended with `OK`, start the new version by hand:
+
+```bash
+cd /srv/chat && rm -f hold-deploy
+APP_IMAGE=ghcr.io/time-4-action/t4a-chat-ui:<merge commit> docker compose up -d ai-agent-ui
+until curl -fsS http://127.0.0.1:3003/healthz; do sleep 2; done
+docker compose exec -T ai-agent-ui printenv APP_VERSION   # the merge commit
+```
+
+If the copy can't be completed, take the way back.
+
+### Check
+
+Log in, open an old conversation, send a message, look at Settings (preferences, tones, memory, usage, Gmail status).
+
+### The way back
+
+If the new version does not start, CI goes back to the old image by itself. By hand, together with t4a-admin:
 
 ```bash
 cd /srv/chat && touch hold-deploy
 APP_IMAGE=$(cat previous-image) docker compose up -d ai-agent-ui
 ```
 
-`previous-image` is from step 3; never leave `APP_IMAGE` out here, without it Compose takes `:latest`, which is
-the new version. Take t4a-admin back too. The copy does not change MongoDB, so it is as it was in step 6. What
-people wrote after step 8 is only in Postgres and does not come along, so decide early.
+Never leave `APP_IMAGE` out here: without it Compose takes `:latest`, which is the new version. The copy does not
+change MongoDB, so it is as it was at the stop. What people wrote since is only in Postgres and does not come along,
+so decide early.
 
-*After the way back*, `main` still holds the new version, and the next merge or re-run would put it live again,
-with old data. Keep `hold-deploy` until the merge is reverted on `main` (`git revert -m 1 <merge commit>`, through
-a pull request), and remove it before that is merged; its deploy brings the old code, on MongoDB. To try again,
-revert the revert on a branch and start at step 3, with the first copy as `copy --overwrite`: it throws away what
-is in Postgres. The new version must not be running then.
+`main` still holds the new version then, and the next merge or re-run would put it live again, with old data. Keep
+`hold-deploy` until the merge is reverted on `main` (`git revert -m 1 <merge commit>`, through a pull request), and
+remove it just before that is merged; its deploy brings the old code, on MongoDB.
 
-**Once it has proved itself**, remove `MONGODB_URI`, `copy-from-mongo.cjs`, `docker-compose.mongo.yaml`, `previous-image` and the
-`mongo` network on the server, and here `scripts/copy-from-mongo.ts`, `tests/copy.test.ts`, the `mongodb` and
-`esbuild` packages, `build:copy`, the MongoDB service in CI and the `data_move` table (with a migration).
+To try again, revert the revert on a branch and start with the copies, now each of them as `copy --overwrite`: it
+throws away what is in Postgres. It refuses while the new version runs and for 3 minutes after.
+
+### Once it has proved itself
+
+Remove `MONGODB_URI`, `copy-from-mongo.cjs`, `docker-compose.mongo.yaml`, `previous-image` and the `mongo` network
+on the server, and here `scripts/copy-from-mongo.ts`, `tests/copy.test.ts`, the `mongodb` and `esbuild` packages,
+`build:copy`, the MongoDB service in CI, and `noteRunning()` with the `data_move` table (with a migration).

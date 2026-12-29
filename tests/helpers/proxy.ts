@@ -11,6 +11,8 @@ export async function openProxy(databaseUrl: string) {
     url: "",
     /** Break the connection instead of passing on the next answer that has this in it. */
     loseAnswer: null as string | null,
+    /** Keep every connection open but pass nothing on. Those opened meanwhile stay dead. */
+    silent: false,
     async up() {
       server = createServer((client) => {
         const upstream = connect(target);
@@ -19,8 +21,12 @@ export async function openProxy(databaseUrl: string) {
           sockets.add(s);
           s.on("error", close).on("close", () => (close(), sockets.delete(s)));
         }
-        client.on("data", (d) => upstream.write(d));
+        let dead = false;
+        client.on("data", (d) => {
+          if (!(dead ||= proxy.silent)) upstream.write(d);
+        });
         upstream.on("data", (d) => {
+          if (dead ||= proxy.silent) return;
           if (proxy.loseAnswer && d.includes(proxy.loseAnswer)) {
             proxy.loseAnswer = null;
             close();

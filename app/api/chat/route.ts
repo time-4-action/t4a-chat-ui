@@ -549,7 +549,7 @@ CRITICAL: Never respond with email content without first calling gmail_read_mess
       // Every step is paid for, so every step is counted, whatever becomes of the reply.
       onStepFinish: ({ usage, stepNumber }) => {
         const { cost, noCacheInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = priceUsage(usage);
-        save(`usage of one step (${cost} USD)`, () => recordUsage(session.user.sub, `${replyId}-${stepNumber}`, {
+        save(`usage of one step of ${session.user.sub} (${cost} USD)`, () => recordUsage(session.user.sub, `${replyId}-${stepNumber}`, {
           modelId,
           conversationCount: conversationId && isFirst && stepNumber === 0 ? 1 : 0,
           inputTokens: noCacheInputTokens,
