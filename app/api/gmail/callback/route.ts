@@ -1,6 +1,5 @@
 import { auth0 } from "@/lib/auth";
-import { connectDB } from "@/lib/mongodb";
-import { UserGmail } from "@/models/user-gmail";
+import { saveGmailToken } from "@/models/user-gmail";
 import { encrypt } from "@/lib/gmail-crypto";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -75,21 +74,7 @@ export async function GET(req: NextRequest) {
   // Encrypt refresh_token before storing
   const { ciphertext, iv, authTag } = encrypt(refresh_token);
 
-  await connectDB();
-  await UserGmail.findOneAndUpdate(
-    { userId: session.user.sub },
-    {
-      $set: {
-        encryptedRefreshToken: ciphertext,
-        iv,
-        authTag,
-        googleEmail,
-        connectedAt: new Date(),
-        updatedAt: new Date(),
-      },
-    },
-    { upsert: true }
-  );
+  await saveGmailToken(session.user.sub, { encryptedRefreshToken: ciphertext, iv, authTag }, googleEmail);
 
   const base = process.env.AUTH0_BASE_URL ?? req.nextUrl.origin;
   return NextResponse.redirect(new URL("/settings?gmailConnected=true", base));

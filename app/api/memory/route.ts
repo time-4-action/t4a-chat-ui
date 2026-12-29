@@ -1,19 +1,14 @@
 import { auth0 } from "@/lib/auth";
-import { connectDB } from "@/lib/mongodb";
-import { UserMemory } from "@/models/user-memory";
+import { getMemory, MEMORY_SECTIONS, type MemorySection, saveMemory } from "@/models/user-memory";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { generateText } from "ai";
 import { NextRequest, NextResponse } from "next/server";
-
-const SECTIONS = ["workContext", "personalContext", "topOfMind", "recentActivity"] as const;
-type Section = typeof SECTIONS[number];
 
 export async function GET() {
   const session = await auth0.getSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  await connectDB();
-  const memory = await UserMemory.findOne({ userId: session.user.sub });
+  const memory = await getMemory(session.user.sub);
   return NextResponse.json({
     workContext: memory?.workContext ?? "",
     personalContext: memory?.personalContext ?? "",
@@ -28,26 +23,17 @@ export async function DELETE(req: NextRequest) {
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { section, all } = await req.json();
-  await connectDB();
 
   if (all) {
-    await UserMemory.findOneAndUpdate(
-      { userId: session.user.sub },
-      { $set: { workContext: "", personalContext: "", topOfMind: "", recentActivity: "", updatedAt: new Date() } },
-      { upsert: true }
-    );
+    await saveMemory(session.user.sub, { workContext: "", personalContext: "", topOfMind: "", recentActivity: "" });
     return NextResponse.json({ ok: true });
   }
 
-  if (!SECTIONS.includes(section as Section)) {
+  if (!MEMORY_SECTIONS.includes(section as MemorySection)) {
     return NextResponse.json({ error: "Invalid section" }, { status: 400 });
   }
 
-  await UserMemory.findOneAndUpdate(
-    { userId: session.user.sub },
-    { $set: { [section]: "", updatedAt: new Date() } },
-    { upsert: true }
-  );
+  await saveMemory(session.user.sub, { [section]: "" });
   return NextResponse.json({ ok: true });
 }
 
@@ -58,8 +44,7 @@ export async function POST(req: NextRequest) {
   const { text: importedText } = await req.json();
   if (!importedText?.trim()) return NextResponse.json({ error: "No text provided" }, { status: 400 });
 
-  await connectDB();
-  const existing = await UserMemory.findOne({ userId: session.user.sub });
+  const existing = await getMemory(session.user.sub);
   const current = {
     workContext: existing?.workContext ?? "",
     personalContext: existing?.personalContext ?? "",
@@ -105,19 +90,12 @@ Return ONLY valid JSON with exactly these keys:
     return NextResponse.json({ error: "Parse failed" }, { status: 500 });
   }
 
-  await UserMemory.findOneAndUpdate(
-    { userId: session.user.sub },
-    {
-      $set: {
-        workContext: updated.workContext || current.workContext,
-        personalContext: updated.personalContext || current.personalContext,
-        topOfMind: updated.topOfMind || current.topOfMind,
-        recentActivity: updated.recentActivity || current.recentActivity,
-        updatedAt: new Date(),
-      },
-    },
-    { upsert: true }
-  );
+  await saveMemory(session.user.sub, {
+    workContext: updated.workContext || current.workContext,
+    personalContext: updated.personalContext || current.personalContext,
+    topOfMind: updated.topOfMind || current.topOfMind,
+    recentActivity: updated.recentActivity || current.recentActivity,
+  });
 
   return NextResponse.json({
     workContext: updated.workContext || current.workContext,

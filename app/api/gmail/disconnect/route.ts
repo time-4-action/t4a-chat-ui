@@ -1,6 +1,5 @@
 import { auth0 } from "@/lib/auth";
-import { connectDB } from "@/lib/mongodb";
-import { UserGmail } from "@/models/user-gmail";
+import { deleteGmailToken, getGmailToken } from "@/models/user-gmail";
 import { decrypt } from "@/lib/gmail-crypto";
 import { NextResponse } from "next/server";
 
@@ -11,8 +10,7 @@ export async function DELETE() {
   const session = await auth0.getSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  await connectDB();
-  const record = await UserGmail.findOne({ userId: session.user.sub });
+  const record = await getGmailToken(session.user.sub);
   if (!record) return NextResponse.json({ ok: true }); // already disconnected
 
   // Get a fresh access_token to revoke (revoke endpoint accepts either token type)
@@ -52,6 +50,6 @@ export async function DELETE() {
     }).catch(() => {});
   }
 
-  await UserGmail.deleteOne({ userId: session.user.sub });
+  await deleteGmailToken(session.user.sub);
   return NextResponse.json({ ok: true });
 }

@@ -1,11 +1,10 @@
 import { auth0 } from "@/lib/auth";
-import { connectDB } from "@/lib/mongodb";
-import { Conversation } from "@/models/conversation";
-import { UserUsage } from "@/models/user-usage";
-import { UserLimit } from "@/models/user-limit";
-import { UserPreference } from "@/models/user-preference";
-import { UserMemory } from "@/models/user-memory";
-import { UserTone } from "@/models/user-tone";
+import { appendTurn, isOthersConversation } from "@/models/conversation";
+import { recordUsage } from "@/models/user-usage";
+import { checkLimit } from "@/models/user-limit";
+import { getPreferences } from "@/models/user-preference";
+import { getMemory, saveMemory } from "@/models/user-memory";
+import { getActiveTone, getTone } from "@/models/user-tone";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createMCPClient } from "@ai-sdk/mcp";
@@ -44,40 +43,6 @@ function htmlToMarkdown(html: string): string {
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
-
-// ─── Cost-limit helpers ────────────────────────────────────────────────────
-
-function getPeriodStart(period: string, now: Date): Date {
-  const d = new Date(now);
-  if (period === "daily") {
-    d.setHours(0, 0, 0, 0);
-    return d;
-  }
-  if (period === "weekly") {
-    const day = d.getDay(); // 0=Sun
-    d.setDate(d.getDate() - day);
-    d.setHours(0, 0, 0, 0);
-    return d;
-  }
-  if (period === "monthly") {
-    d.setDate(1);
-    d.setHours(0, 0, 0, 0);
-    return d;
-  }
-  // total — period never resets; use epoch as fixed start
-  return new Date(0);
-}
-
-function getNextReset(period: string, periodStart: Date): Date | null {
-  if (period === "total") return null;
-  const d = new Date(periodStart);
-  if (period === "daily")   { d.setDate(d.getDate() + 1); return d; }
-  if (period === "weekly")  { d.setDate(d.getDate() + 7); return d; }
-  if (period === "monthly") { d.setMonth(d.getMonth() + 1); return d; }
-  return null;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 
 const BASE_SYSTEM_PROMPT = `You are the time-4-action AI assistant. You help the team with product information, orders, and internal tasks. You have access to company tools — always use them when asked about products, orders, or customer data.
 
@@ -192,7 +157,7 @@ async function buildSystemPrompt(userId: string, toneId?: string): Promise<strin
   const dateStr = now.toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" });
   const dateContext = `\n\nCurrent date: ${dateStr}`;
 
-  const prefs = await UserPreference.findOne({ userId });
+  const prefs = await getPreferences(userId);
 
   const lines: string[] = [];
 
@@ -230,7 +195,7 @@ async function buildSystemPrompt(userId: string, toneId?: string): Promise<strin
     }
   }
 
-  const memory = await UserMemory.findOne({ userId });
+  const memory = await getMemory(userId);
   const memorySections = [
     memory?.workContext && `Work context:\n${memory.workContext}`,
     memory?.personalContext && `Personal context:\n${memory.personalContext}`,
@@ -245,8 +210,8 @@ async function buildSystemPrompt(userId: string, toneId?: string): Promise<strin
   }
 
   const activeTone = toneId
-    ? await UserTone.findOne({ _id: toneId, userId })
-    : await UserTone.findOne({ userId, isActive: true });
+    ? await getTone(toneId, userId)
+    : await getActiveTone(userId);
   if (activeTone?.generatedPrompt) {
     lines.push("\n\n--- ACTIVE TONE ---");
     lines.push(`The user has activated a custom writing tone called "${activeTone.name}". Apply this tone to all your responses.`);
@@ -269,8 +234,7 @@ interface MemorySummary {
 async function updateMemorySummary(userId: string, userMsg: string, assistantMsg: string) {
   if (!userMsg.trim() || !assistantMsg.trim()) return;
 
-  await connectDB();
-  const memory = await UserMemory.findOne({ userId });
+  const memory = await getMemory(userId);
   const current: MemorySummary = {
     workContext: memory?.workContext ?? "",
     personalContext: memory?.personalContext ?? "",
@@ -315,19 +279,12 @@ Return ONLY valid JSON with these exact keys:
     return;
   }
 
-  await UserMemory.findOneAndUpdate(
-    { userId },
-    {
-      $set: {
-        workContext: updated.workContext ?? current.workContext,
-        personalContext: updated.personalContext ?? current.personalContext,
-        topOfMind: updated.topOfMind ?? current.topOfMind,
-        recentActivity: updated.recentActivity ?? current.recentActivity,
-        updatedAt: new Date(),
-      },
-    },
-    { upsert: true }
-  );
+  await saveMemory(userId, {
+    workContext: updated.workContext ?? current.workContext,
+    personalContext: updated.personalContext ?? current.personalContext,
+    topOfMind: updated.topOfMind ?? current.topOfMind,
+    recentActivity: updated.recentActivity ?? current.recentActivity,
+  });
 }
 
 // Truncate oversized tool results so large MCP payloads don't bloat every turn.
@@ -424,14 +381,12 @@ export async function POST(req: NextRequest) {
   const modelId: ModelId = (requestedModel as ModelId) ?? DEFAULT_MODEL;
   const isAnthropicModel = MODEL_CONFIGS[modelId].provider === "anthropic";
 
-  await connectDB();
 
   // Admins can VIEW any conversation, but writes (new messages) are owner-only.
   // Without this check, an admin opening someone else's link and typing into the
   // input would append messages to that user's conversation under the admin's identity.
   if (conversationId) {
-    const owner = await Conversation.findById(conversationId).select("userId").lean<{ userId: string }>();
-    if (owner && owner.userId !== session.user.sub) {
+    if (await isOthersConversation(conversationId, session.user.sub)) {
       return NextResponse.json(
         { error: "forbidden", message: "Cannot send messages in another user's conversation." },
         { status: 403 }
@@ -440,41 +395,29 @@ export async function POST(req: NextRequest) {
   }
 
   // ── Cost limit check ─────────────────────────────────────────────────────
-  const userLimit = await UserLimit.findOne({ userId: session.user.sub });
-  if (userLimit) {
-    const now = new Date();
-    const expectedStart = getPeriodStart(userLimit.period, now);
-    if (userLimit.periodStart < expectedStart) {
-      await UserLimit.updateOne(
-        { userId: session.user.sub },
-        { $set: { currentSpendUsd: 0, periodStart: expectedStart, updatedAt: now } }
-      );
-      userLimit.currentSpendUsd = 0;
-    }
-    if (userLimit.currentSpendUsd >= userLimit.limitUsd) {
-      const nextReset = getNextReset(userLimit.period, userLimit.periodStart);
-      return NextResponse.json(
-        {
-          error: "limit_exceeded",
-          limitUsd: userLimit.limitUsd,
-          currentSpendUsd: userLimit.currentSpendUsd,
-          period: userLimit.period,
-          resetAt: nextReset ?? null,
-        },
-        { status: 429 }
-      );
-    }
+  const exceeded = await checkLimit(session.user.sub);
+  if (exceeded) {
+    return NextResponse.json(
+      {
+        error: "limit_exceeded",
+        limitUsd: exceeded.limitUsd,
+        currentSpendUsd: exceeded.currentSpendUsd,
+        period: exceeded.period,
+        resetAt: exceeded.resetAt,
+      },
+      { status: 429 }
+    );
   }
   // ────────────────────────────────────────────────────────────────────────
 
-  const userPrefs = await UserPreference.findOne({ userId: session.user.sub });
+  const userPrefs = await getPreferences(session.user.sub);
   const promptCachingEnabled = userPrefs?.promptCaching !== false;
 
   const rawMessages = await convertToModelMessages(uiMessages);
   const processedMessages = applyMessageWindow(truncateToolResults(rawMessages));
   const messages = isAnthropicModel && promptCachingEnabled ? withCacheControl(processedMessages) : processedMessages;
 
-  // Extract last user message text + files for MongoDB save
+  // Extract last user message text + files for the database
   const lastUserMsg = [...uiMessages].reverse().find((m) => m.role === "user");
   const lastUserText = lastUserMsg?.parts
     ?.filter((p) => p.type === "text")
@@ -585,7 +528,6 @@ CRITICAL: Never respond with email content without first calling gmail_read_mess
         }
 
         if (conversationId && text) {
-          await connectDB();
           const isFirst = uiMessages.filter((m) => m.role === "user").length === 1;
 
           // totalUsage aggregates across all steps (tool call rounds).
@@ -606,17 +548,15 @@ CRITICAL: Never respond with email content without first calling gmail_read_mess
           const firstFileName = lastUserFiles[0]?.filename;
           const titleSource = lastUserText || (firstFileName ? `[File] ${firstFileName}` : "New Chat");
 
-          await UserUsage.findOneAndUpdate(
-            { userId: session.user.sub, modelId },
-            { $inc: { totalCostUsd: reqCost, conversationCount: isFirst ? 1 : 0, inputTokens: noCacheInputTokens, outputTokens, cacheReadTokens, cacheCreationTokens: cacheWriteTokens } },
-            { upsert: true }
-          );
-          if (reqCost > 0) {
-            await UserLimit.updateOne(
-              { userId: session.user.sub },
-              { $inc: { currentSpendUsd: reqCost }, $set: { updatedAt: new Date() } }
-            );
-          }
+          await recordUsage(session.user.sub, {
+            modelId,
+            conversationCount: isFirst ? 1 : 0,
+            inputTokens: noCacheInputTokens,
+            outputTokens,
+            cacheReadTokens,
+            cacheCreationTokens: cacheWriteTokens,
+            totalCostUsd: reqCost,
+          });
           // Reconstruct full UIMessage parts from steps for proper history rendering
           const assistantParts: any[] = [];
           for (const step of steps) {
@@ -641,21 +581,12 @@ CRITICAL: Never respond with email content without first calling gmail_read_mess
             { type: "text", text: lastUserText, state: "done" },
           ];
 
-          await Conversation.findByIdAndUpdate(conversationId, {
-            $push: {
-              messages: {
-                $each: [
-                  { role: "user", content: lastUserText, files: lastUserFiles, parts: userParts },
-                  { role: "assistant", content: text, parts: assistantParts },
-                ],
-              },
-            },
-            $inc: { totalCostUsd: reqCost },
-            $set: {
-              updatedAt: new Date(),
-              model: modelId,
-              ...(isFirst && { title: titleSource.slice(0, 60) }),
-            },
+          await appendTurn(conversationId, session.user.sub, {
+            model: modelId,
+            costUsd: reqCost,
+            title: isFirst ? titleSource.slice(0, 60) : undefined,
+            user: { content: lastUserText, files: lastUserFiles, parts: userParts },
+            assistant: { content: text, parts: assistantParts },
           });
         }
       },
