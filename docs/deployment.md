@@ -289,19 +289,20 @@ window: a limit set in one database is not seen by an app on the other.
 
    ```bash
    cd /srv/chat
-   export OLD=$(docker inspect --format '{{.Config.Image}}' $(docker compose ps -q ai-agent-ui)); echo "$OLD"
+   docker inspect --format '{{.Config.Image}}' $(docker compose ps -q ai-agent-ui) | tee previous-image
    val() { sed -n "s/^$1=//p" .env.local | tail -n 1 | tr -d '\r' | sed -E "s/^(['\"])(.*)\1\$/\2/"; }
    copy() {
      MONGODB_URI=$(val MONGODB_URI) DATABASE_URL=$(val DATABASE_URL) \
      docker run --rm -l traefik.enable=false --network db --network mongo -e MONGODB_URI -e DATABASE_URL \
-       -v "$PWD/copy-from-mongo.cjs:/tmp/copy.cjs:ro" "$OLD" node /tmp/copy.cjs "$@"; echo "exit $?"
+       -v "$PWD/copy-from-mongo.cjs:/tmp/copy.cjs:ro" "$(cat previous-image)" node /tmp/copy.cjs "$@"; echo "exit $?"
    }
    copy --dry-run
    ```
 
-   Read what it lists under "Missing or odd fields" and "Problems". Then the first copy: `copy`. It must end
-   with `OK: every document is in Postgres` and `exit 0`. It also creates the tables, so t4a-admin's role can
-   get its rights on them now (see t4a-admin's docs).
+   The second line prints the image that runs now, with a commit SHA, and keeps it for the way back. Read what
+   the dry run lists under "Missing or odd fields" and "Problems". Then the first copy: `copy`. It must end with
+   `OK: every document is in Postgres` and `exit 0`. It also creates the tables, so t4a-admin's role can get its
+   rights on them now (see t4a-admin's docs).
 4. `cp docker-compose.yaml docker-compose.mongo.yaml`, then save `deploy/docker-compose.t4a.yaml` as
    `docker-compose.yaml` (it adds the `db` network). The running container does not notice.
 5. `touch hold-deploy`, then merge. CI checks, builds and pulls the image, and waits. It is on the server when
@@ -330,7 +331,7 @@ window: a limit set in one database is not seen by an app on the other.
 - `FAILED: n problem(s)`: the documents named there are not in Postgres, the others are. Correct them in
   MongoDB and run `copy` again, as often as needed.
 - In step 7, if it can't be solved in a few minutes, call it off: leave `hold-deploy` where it is, start both
-  old apps (`APP_IMAGE=$OLD docker compose up -d ai-agent-ui` here, `docker compose start t4a-admin` in
+  old apps (`APP_IMAGE=$(cat previous-image) docker compose up -d ai-agent-ui` here, `docker compose start t4a-admin` in
   `/srv/admin`) and go on with "After the way back". CI's run ends red without touching anything.
 - It refuses when the app has started on this Postgres (also when that deploy was rolled back), or when
   Postgres has rows it did not copy: copying again would bring back what people have deleted and undo what
@@ -342,10 +343,10 @@ If the new version does not start, CI goes back to the old image by itself. By h
 
 ```bash
 cd /srv/chat && touch hold-deploy
-APP_IMAGE=$OLD docker compose up -d ai-agent-ui
+APP_IMAGE=$(cat previous-image) docker compose up -d ai-agent-ui
 ```
 
-`$OLD` is the image from step 3; never leave `APP_IMAGE` out here, without it Compose takes `:latest`, which is
+`previous-image` is from step 3; never leave `APP_IMAGE` out here, without it Compose takes `:latest`, which is
 the new version. Take t4a-admin back too. The copy does not change MongoDB, so it is as it was in step 6. What
 people wrote after step 8 is only in Postgres and does not come along, so decide early.
 
@@ -355,6 +356,6 @@ a pull request), and remove it before that is merged; its deploy brings the old 
 revert the revert on a branch and start at step 3, with the first copy as `copy --overwrite`: it throws away what
 is in Postgres. The new version must not be running then.
 
-**Once it has proved itself**, remove `MONGODB_URI`, `copy-from-mongo.cjs`, `docker-compose.mongo.yaml` and the
+**Once it has proved itself**, remove `MONGODB_URI`, `copy-from-mongo.cjs`, `docker-compose.mongo.yaml`, `previous-image` and the
 `mongo` network on the server, and here `scripts/copy-from-mongo.ts`, `tests/copy.test.ts`, the `mongodb` and
 `esbuild` packages, `build:copy`, the MongoDB service in CI and the `data_move` table (with a migration).
