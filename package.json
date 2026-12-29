@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build:copy": "esbuild scripts/copy-from-mongo.ts --bundle --platform=node --target=node20 --log-level=warning --outfile=dist/copy-from-mongo.cjs"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^3.0.54",

@@ -15,3 +15,6 @@ docker-compose.yaml
 docs
 scripts
 deploy
+tests
+vitest.config.ts
+dist
