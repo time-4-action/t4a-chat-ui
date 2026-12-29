@@ -318,7 +318,7 @@ describe("chat", () => {
     expect(json.title).toBe("question");
     expect(json.messages.map((m: Json) => m.content)).toEqual(["question", "answer"]);
     expect(json.messages.map((m: Json) => m.parts.at(-1).text)).toEqual(["question", "answer"]);
-    expect((await call((await usage()).GET)).json).toHaveLength(1);
+    expect((await call((await usage()).GET)).json.totalCostUsd).toBe(cost);
   });
 
   it("stores the turn, its cost and its tokens", async () => {
