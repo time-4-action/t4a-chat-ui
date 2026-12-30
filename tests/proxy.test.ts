@@ -97,6 +97,8 @@ describe("the token for the MCP server", () => {
     };
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     expect(await open("/chat/new")).toMatchObject({ next: true });
+    expect(await open("/api/usage")).toMatchObject({ next: true });
+    expect(login.renewed).toBe(1); // tried again after 10 seconds, not for every request
     expect(log).toHaveBeenCalledWith("[proxy] could not renew the token:", "no answer");
     log.mockRestore();
   });

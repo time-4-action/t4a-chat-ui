@@ -6,6 +6,9 @@ const ROLES_CLAIM = "https://time-4-action.com/roles";
 
 // Seconds before its end at which the token for the MCP server is renewed.
 const RENEW_BEFORE = 60;
+// After a renewal without an answer the next one waits 10 seconds, so an outage doesn't slow every request down.
+const RETRY_MS = 10_000;
+let quietUntil = 0;
 
 /**
  * Renews the token for the MCP server when it is about to end, and saves it in the session cookie of this response.
@@ -14,13 +17,14 @@ const RENEW_BEFORE = 60;
  * chatting on without tools.
  */
 async function renewToken(request: NextRequest, response: NextResponse, { refreshToken, expiresAt }: { refreshToken?: string; expiresAt: number }) {
-  if (!refreshToken || expiresAt - Date.now() / 1000 > RENEW_BEFORE) return true;
+  if (!refreshToken || expiresAt - Date.now() / 1000 > RENEW_BEFORE || Date.now() < quietUntil) return true;
   try {
     await auth0.getAccessToken(request, response, { refresh: true });
   } catch (err) {
     const cause = (err as { cause?: { code?: string; message?: string } }).cause;
     if (cause?.code === "invalid_grant") return false;
     // The login doesn't answer: go on without a new token, the chat then has no tools.
+    quietUntil = Date.now() + RETRY_MS;
     console.error("[proxy] could not renew the token:", cause?.message ?? (err as Error).message);
   }
   return true;
