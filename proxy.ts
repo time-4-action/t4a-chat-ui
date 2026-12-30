@@ -4,6 +4,28 @@ import { NextRequest, NextResponse } from "next/server";
 
 const ROLES_CLAIM = "https://time-4-action.com/roles";
 
+// Seconds before its end at which the token for the MCP server is renewed.
+const RENEW_BEFORE = 60;
+
+/**
+ * Renews the token for the MCP server when it is about to end, and saves it in the session cookie of this response.
+ * The new login service takes each refresh token only once. If the new one got lost on the way to the browser (the
+ * request was stopped), it says no: then this is false and the person goes through the login again, instead of
+ * chatting on without tools.
+ */
+async function renewToken(request: NextRequest, response: NextResponse, { refreshToken, expiresAt }: { refreshToken?: string; expiresAt: number }) {
+  if (!refreshToken || expiresAt - Date.now() / 1000 > RENEW_BEFORE) return true;
+  try {
+    await auth0.getAccessToken(request, response, { refresh: true });
+  } catch (err) {
+    const cause = (err as { cause?: { code?: string; message?: string } }).cause;
+    if (cause?.code === "invalid_grant") return false;
+    // The login doesn't answer: go on without a new token, the chat then has no tools.
+    console.error("[proxy] could not renew the token:", cause?.message ?? (err as Error).message);
+  }
+  return true;
+}
+
 export async function proxy(request: NextRequest) {
   const authResponse = await auth0.middleware(request);
 
@@ -30,6 +52,13 @@ export async function proxy(request: NextRequest) {
 
   if (!roles.includes("ai")) {
     return NextResponse.redirect(new URL("/unauthorized", request.url));
+  }
+
+  if (!(await renewToken(request, authResponse, session.tokenSet))) {
+    if (pathname.startsWith("/api/")) return NextResponse.json({ error: "Log in again." }, { status: 401 });
+    const login = new URL("/auth/login", request.url);
+    login.searchParams.set("returnTo", pathname + request.nextUrl.search);
+    return NextResponse.redirect(login);
   }
 
   return authResponse;

@@ -65,6 +65,9 @@ auth0.middleware()       ← handles /auth/* routes, refreshes tokens
 Is route /auth/* or /unauthorized?  ─── yes ──► pass through
       │ no
       ▼
+Does the login still count?  ─── no ──► /auth/login (API routes: 401)
+      │ yes                      (lib/login-check.ts; not asked with Auth0)
+      ▼
 Decode session JWT payload
 Extract roles from "https://time-4-action.com/roles" claim
       │
@@ -72,10 +75,23 @@ Extract roles from "https://time-4-action.com/roles" claim
 roles.includes("ai")?  ─── no ──► redirect to /unauthorized
       │ yes
       ▼
+Renew the MCP token in its last minute, saved in the session cookie
+      │
+      ▼
 Pass through to the route
 ```
 
 The roles are read from the **session cookie** (ID token), not from an API call — zero additional latency.
+
+### Another login service instead of Auth0
+
+`AUTH0_DOMAIN` decides. With a domain ending in `.auth0.com` nothing extra happens. With any other domain
+`lib/login-check.ts` asks that service at most once a minute per login whether it still counts, so a block, a new
+password, another email or other roles take effect within a minute. If the service doesn't answer, people checked in the
+last 10 minutes go on and everyone else gets an error page (503); the log says why (`[login-check]`).
+
+Only settings change: `AUTH0_DOMAIN`, `AUTH0_CLIENT_ID`, `AUTH0_CLIENT_SECRET`, `AUTH0_MCP_AUDIENCE` and a new
+`AUTH0_SECRET`, which ends the old sessions. Switch t4a-mcp (`AUTH0_DOMAIN`) at the same time. Back: restore the old values.
 
 ---
 
@@ -231,4 +247,5 @@ AUTH0_MCP_AUDIENCE=     # API identifier (e.g., https://api.time-4-action.com)
 | MCP 401 despite valid session | Token `aud` mismatch | Ensure `AUTH0_MCP_AUDIENCE` is identical on client and server |
 | Token expired | `offline_access` scope missing | Add to `authorizationParameters.scope` in `lib/auth.ts` |
 | Tool returns "Forbidden" | User missing required permission | Assign permission via Auth0 Dashboard → Roles |
-| `kid` not found in JWKS | Auth0 rotated keys, old key cached | Restart MCP server process |
+| `kid` not found in JWKS | Keys rotated less than a minute after the MCP server last fetched them | Wait a minute |
+| "We can't check your login right now" | The login service doesn't answer or `AUTH0_CLIENT_SECRET` is wrong | See `[login-check]` in the log |

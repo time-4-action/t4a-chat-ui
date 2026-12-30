@@ -7,11 +7,20 @@ import { fakes } from "./helpers/fakes";
 
 // The proxy is the only place that asks for the "ai" role and whether the login still counts.
 
-const login = vi.hoisted(() => ({ idToken: undefined as string | undefined }));
+const login = vi.hoisted(() => ({
+  idToken: undefined as string | undefined,
+  expiresIn: 600,
+  renewed: 0,
+  renew: (() => {}) as (response: NextResponse) => void,
+}));
 vi.mock("@/lib/auth", () => ({
   auth0: {
     middleware: async () => NextResponse.next(),
-    getSession: async () => (login.idToken ? { user: { sub: "auth0|ana" }, tokenSet: { idToken: login.idToken } } : null),
+    getSession: async () => (login.idToken ? { user: { sub: "auth0|ana" }, tokenSet: { idToken: login.idToken, refreshToken: "refresh", expiresAt: Date.now() / 1000 + login.expiresIn } } : null),
+    getAccessToken: async (_request: NextRequest, response: NextResponse) => {
+      login.renewed++;
+      login.renew(response);
+    },
   },
 }));
 
@@ -22,7 +31,7 @@ function loginWith(...roles: string[]) {
 }
 const open = async (path: string) => {
   const res = await proxy(new NextRequest(`http://localhost${path}`));
-  return { status: res.status, to: res.headers.get("location")?.replace("http://localhost", ""), next: res.headers.get("x-middleware-next") === "1" };
+  return { status: res.status, to: res.headers.get("location")?.replace("http://localhost", ""), next: res.headers.get("x-middleware-next") === "1", cookie: res.headers.get("set-cookie") };
 };
 const matches = (url: string) => unstable_doesMiddlewareMatch({ config, url });
 
@@ -36,6 +45,7 @@ beforeEach(() => {
   vi.stubEnv("AUTH0_DOMAIN", "tenant.eu.auth0.com");
   vi.stubEnv("AUTH0_CLIENT_ID", "t4a-chat");
   vi.stubEnv("AUTH0_CLIENT_SECRET", "client-secret");
+  Object.assign(login, { expiresIn: 600, renewed: 0, renew: () => {} });
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -58,6 +68,40 @@ describe("the ai role", () => {
   });
 });
 
+describe("the token for the MCP server", () => {
+  it("is renewed in its last minute, not before", async () => {
+    loginWith("ai");
+    login.renew = (response) => void response.cookies.set("__session", "new");
+    expect(await open("/chat/new")).toMatchObject({ next: true, cookie: null });
+    expect(login.renewed).toBe(0);
+    login.expiresIn = 50;
+    expect(await open("/chat/new")).toMatchObject({ next: true, cookie: "__session=new; Path=/" });
+    expect(login.renewed).toBe(1);
+  });
+
+  it("leads to the login when it can't be renewed any more", async () => {
+    loginWith("ai");
+    login.expiresIn = -5;
+    login.renew = () => {
+      throw Object.assign(new Error("expired"), { cause: { code: "invalid_grant" } });
+    };
+    expect(await open("/chat/new?x=1")).toMatchObject({ status: 307, to: "/auth/login?returnTo=%2Fchat%2Fnew%3Fx%3D1" });
+    expect(await open("/api/chat")).toMatchObject({ status: 401 });
+  });
+
+  it("is not needed to go on while the login doesn't answer", async () => {
+    loginWith("ai");
+    login.expiresIn = -5;
+    login.renew = () => {
+      throw new Error("no answer");
+    };
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await open("/chat/new")).toMatchObject({ next: true });
+    expect(log).toHaveBeenCalledWith("[proxy] could not renew the token:", "no answer");
+    log.mockRestore();
+  });
+});
+
 describe("the login check", () => {
   let asked: { url: string; body: unknown }[];
   const answer = (make: () => Response) => {
@@ -68,15 +112,16 @@ describe("the login check", () => {
     };
   };
 
-  it("asks nobody while Auth0 is the login", async () => {
+  it.each(["tenant.eu.auth0.com", "tenant.eu.auth0.com/", "https://Tenant.EU.Auth0.com/", ""])("asks nobody while Auth0 is the login (%j)", async (domain) => {
+    vi.stubEnv("AUTH0_DOMAIN", domain);
     answer(() => Response.json({ active: false }));
     loginWith("ai");
     expect(await open("/settings")).toMatchObject({ next: true });
     expect(asked).toEqual([]);
   });
 
-  it("asks once for a login that counts", async () => {
-    vi.stubEnv("AUTH0_DOMAIN", "login.example.com");
+  it.each(["login.example.com", "https://Login.example.com/"])("asks once for a login that counts (%s)", async (domain) => {
+    vi.stubEnv("AUTH0_DOMAIN", domain);
     answer(() => Response.json({ active: true }));
     loginWith("ai");
     expect(await open("/settings")).toMatchObject({ next: true });
