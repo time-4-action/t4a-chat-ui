@@ -86,7 +86,7 @@ The roles are read from the **session cookie** (ID token), not from an API call 
 ### Another login service instead of Auth0
 
 `AUTH0_DOMAIN` decides. With a domain ending in `.auth0.com` nothing extra happens. With any other domain
-`lib/login-check.ts` asks that service at most once a minute per login whether it still counts, so a block, a new
+`lib/login-check.ts` asks that service at most once a minute per login whether it still counts, so a block, a logout, a new
 password, another email or other roles take effect within a minute. If the service doesn't answer, people checked in the
 last 10 minutes go on and everyone else gets an error page (503); the log says why (`[login-check]`).
 

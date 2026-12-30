@@ -1,6 +1,6 @@
 /**
  * For the apps (copy to lib/login-check.ts, or login-check.js where the app is JavaScript): is the login this person
- * came in with still true? The login service says no after a block, a new password, a changed email or other roles.
+ * came in with still true? The login service says no after a block, a logout, a new password, a changed email or other roles.
  * Then they go to /auth/login: whoever may still log in comes straight back, with their new roles.
  *
  * Works in proxy.ts (Node) and in middleware.ts (Edge): only web standards, no node: modules.
@@ -9,13 +9,26 @@
  * and it is asked again every 10 seconds, so an outage doesn't slow every page down. Who has no recent answer then gets
  * an error page (503), never a redirect: sending them to a login that doesn't work would go round in circles.
  *
- * With Auth0 as the domain it does nothing, so it can go live before the switch.
+ * With Auth0 in AUTH0_DOMAIN, or nothing, it does nothing, so it can go live before the switch.
  */
 const FRESH_MS = 60_000;
 const KEEP_MS = 10 * 60_000;
 const RETRY_MS = 10_000;
 /** Paths a script calls: they get a status, not a redirect. */
 const API = /^\/(api|nextapi)(\/|$)/;
+
+/**
+ * The host of our own login service, or null while the login is Auth0's or not set. The setting counts in any spelling:
+ * with https://, a slash at the end or capital letters.
+ */
+export function loginServiceHost(): string | null {
+  const host = (process.env.AUTH0_DOMAIN ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/\/.*$/, "");
+  return !host || host.endsWith(".auth0.com") ? null : host;
+}
 
 type Answer = "yes" | "no" | "unknown";
 const seen = new Map<string, { at: number; ok: boolean }>();
@@ -28,9 +41,8 @@ async function hash(text: string): Promise<string> {
 }
 
 export async function loginStillTrue(idToken: string | undefined): Promise<Answer> {
-  // As people write it: https:// in front, a slash at the end or capitals mean the same domain.
-  const domain = (process.env.AUTH0_DOMAIN ?? "").trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/+$/, "");
-  if (!domain || domain.endsWith(".auth0.com")) return "yes";
+  const host = loginServiceHost();
+  if (!host) return "yes";
   if (!idToken) return "no";
   const key = await hash(idToken);
   const last = seen.get(key);
@@ -41,16 +53,16 @@ export async function loginStillTrue(idToken: string | undefined): Promise<Answe
   // Several requests of one page ask once.
   let answer = asking.get(key);
   if (!answer) {
-    answer = ask(domain, idToken, key).finally(() => asking.delete(key));
+    answer = ask(host, idToken, key).finally(() => asking.delete(key));
     asking.set(key, answer);
   }
   const now = await answer;
   return now === "unknown" ? old : now;
 }
 
-async function ask(domain: string, idToken: string, key: string): Promise<Answer> {
+async function ask(host: string, idToken: string, key: string): Promise<Answer> {
   try {
-    const res = await fetch(`https://${domain}/api/auth/session-check`, {
+    const res = await fetch(`https://${host}/api/auth/session-check`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ client_id: process.env.AUTH0_CLIENT_ID, client_secret: process.env.AUTH0_CLIENT_SECRET, id_token: idToken }),
