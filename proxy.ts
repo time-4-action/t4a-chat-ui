@@ -1,4 +1,5 @@
 import { auth0 } from "@/lib/auth";
+import { loginStop } from "@/lib/login-check";
 import { NextRequest, NextResponse } from "next/server";
 
 const ROLES_CLAIM = "https://time-4-action.com/roles";
@@ -17,6 +18,9 @@ export async function proxy(request: NextRequest) {
 
   // Not logged in — auth0 middleware will handle redirect to login
   if (!session) return authResponse;
+
+  const stop = await loginStop(request, session.tokenSet?.idToken);
+  if (stop) return stop;
 
   const idToken = (session as any).tokenSet?.idToken;
   const tokenPayload = idToken
