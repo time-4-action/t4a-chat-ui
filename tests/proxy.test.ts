@@ -155,3 +155,14 @@ describe("the login check", () => {
     log.mockRestore();
   });
 });
+
+describe("the login library", () => {
+  it.each(["tenant.eu.auth0.com", "tenant.eu.auth0.com/", "https://Tenant.eu.auth0.com/", " login.example.com/ "])("starts with %s as the domain", async (domain) => {
+    vi.stubEnv("AUTH0_DOMAIN", domain);
+    vi.stubEnv("AUTH0_SECRET", "0".repeat(64));
+    vi.stubEnv("APP_BASE_URL", "http://localhost");
+    vi.resetModules();
+    const { auth0 } = await vi.importActual<typeof import("@/lib/auth")>("@/lib/auth");
+    expect(await auth0.getSession(new NextRequest("http://localhost/"))).toBeNull();
+  });
+});
