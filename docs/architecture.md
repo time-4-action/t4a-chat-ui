@@ -25,8 +25,8 @@ System design, technology choices, and data flow for the time-4-action AI chat a
                     ┌─────────┘      │      └──────────┐
                     ▼                ▼                  ▼
              ┌────────────┐  ┌────────────┐    ┌──────────────┐
-             │  Anthropic │  │  MongoDB   │    │  MCP Server  │
-             │  Claude AI │  │  (Atlas)   │    │ (MetaKocka)  │
+             │  Anthropic │  │  Postgres  │    │  MCP Server  │
+             │  Claude AI │  │            │    │ (MetaKocka)  │
              │            │  │            │    │              │
              │ Opus/      │  │ Convos     │    │ Products     │
              │ Sonnet/    │  │ Prefs      │    │ Orders       │
@@ -57,7 +57,7 @@ System design, technology choices, and data flow for the time-4-action AI chat a
 | **AI Provider** | @ai-sdk/anthropic | 3 |
 | **MCP Client** | @ai-sdk/mcp | 1 |
 | **Auth** | @auth0/nextjs-auth0 | 4 |
-| **Database** | MongoDB + Mongoose | 9 |
+| **Database** | PostgreSQL, `postgres` (plain SQL) | 18 |
 | **UI** | shadcn/ui (New York) | - |
 | **CSS** | Tailwind CSS | 4 |
 | **Icons** | lucide-react | - |
@@ -91,7 +91,7 @@ Browser                   Next.js                    Auth0             MCP Serve
   │◄── streaming response ───│                         │                   │
   │                          │                         │                   │
   │                          │── onFinish:                                │
-  │                          │   save to MongoDB                          │
+  │                          │   save to Postgres                         │
   │                          │   update user memory                       │
   │                          │   track usage & cost                       │
   │                          │   close MCP client                         │
@@ -179,7 +179,7 @@ components/
 
 lib/
 ├── auth.ts                          # Auth0Client singleton
-├── mongodb.ts                       # Mongoose connection cache
+├── db.ts                            # Postgres pool, migrations, text cleaning
 ├── utils.ts                         # cn() class combiner
 ├── models.ts                        # Model configs & cost calculations
 ├── capabilities.ts                  # MCP tool categories & metadata
@@ -191,7 +191,7 @@ lib/
 └── export/                          # Export generators (DOCX, PDF, PPTX)
 
 models/
-├── conversation.ts                  # Chat history schema
+├── conversation.ts                  # Chat history
 ├── user-preference.ts               # Communication preferences
 ├── user-memory.ts                   # Persistent AI memory
 ├── user-tone.ts                     # Custom writing tone profiles

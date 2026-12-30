@@ -1,19 +1,40 @@
-import mongoose, { Schema } from "mongoose";
+import { getSql, newId, text } from "@/lib/db";
 
-// Stores per-user encrypted Gmail OAuth tokens.
-// refresh_token is AES-256-GCM encrypted before storage.
-// iv and authTag are stored alongside the ciphertext for decryption.
-const UserGmailSchema = new Schema({
-  userId: { type: String, required: true, index: true, unique: true },
-  // Encrypted refresh token fields
-  encryptedRefreshToken: { type: String, required: true },
-  iv: { type: String, required: true },           // hex-encoded 12-byte IV
-  authTag: { type: String, required: true },      // hex-encoded 16-byte GCM auth tag
-  // Google account info (non-sensitive, stored plaintext)
-  googleEmail: { type: String, default: "" },
-  connectedAt: { type: Date, default: Date.now },
-  updatedAt: { type: Date, default: Date.now },
-});
+// Per-user Gmail OAuth token. The refresh token is AES-256-GCM encrypted
+// (lib/gmail-crypto.ts) before it gets here; iv and authTag sit next to the
+// ciphertext for decryption. Never log these.
+export interface EncryptedToken {
+  encryptedRefreshToken: string;
+  iv: string;
+  authTag: string;
+}
 
-export const UserGmail =
-  mongoose.models.UserGmail || mongoose.model("UserGmail", UserGmailSchema);
+export async function saveGmailToken(userId: string, token: EncryptedToken, googleEmail: string): Promise<void> {
+  const now = new Date();
+  await getSql()`
+    INSERT INTO user_gmail
+      (id, user_id, encrypted_refresh_token, iv, auth_tag, google_email, connected_at, updated_at)
+    VALUES (${newId()}, ${userId}, ${token.encryptedRefreshToken}, ${token.iv}, ${token.authTag},
+      ${text(googleEmail)}, ${now}, ${now})
+    ON CONFLICT (user_id) DO UPDATE SET
+      encrypted_refresh_token = excluded.encrypted_refresh_token, iv = excluded.iv, auth_tag = excluded.auth_tag,
+      google_email = excluded.google_email, connected_at = excluded.connected_at, updated_at = excluded.updated_at`;
+}
+
+export async function getGmailToken(userId: string): Promise<EncryptedToken | null> {
+  const [row] = await getSql()<EncryptedToken[]>`
+    SELECT encrypted_refresh_token AS "encryptedRefreshToken", iv, auth_tag AS "authTag"
+    FROM user_gmail WHERE user_id = ${userId}`;
+  return row ?? null;
+}
+
+/** The connected account, without the encrypted fields. */
+export async function getGmailAccount(userId: string): Promise<{ googleEmail: string; connectedAt: Date } | null> {
+  const [row] = await getSql()<{ googleEmail: string; connectedAt: Date }[]>`
+    SELECT google_email AS "googleEmail", connected_at AS "connectedAt" FROM user_gmail WHERE user_id = ${userId}`;
+  return row ?? null;
+}
+
+export async function deleteGmailToken(userId: string): Promise<void> {
+  await getSql()`DELETE FROM user_gmail WHERE user_id = ${userId}`;
+}

@@ -3,15 +3,13 @@
  * Returns null if the user has not connected Gmail or if the exchange fails.
  * This is called in the chat route before creating the Gmail MCP client.
  */
-import { connectDB } from "@/lib/mongodb";
-import { UserGmail } from "@/models/user-gmail";
+import { getGmailToken } from "@/models/user-gmail";
 import { decrypt } from "@/lib/gmail-crypto";
 
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 
 export async function getGmailAccessToken(userId: string): Promise<string | null> {
-  await connectDB();
-  const record = await UserGmail.findOne({ userId });
+  const record = await getGmailToken(userId);
   if (!record) return null;
 
   try {

@@ -5,8 +5,8 @@
 #
 # Traefik (/srv/edge) routes chat.time-4-action.com here, behind Cloudflare. Responses stream (SSE):
 # Traefik has no write timeout and its compress middleware skips text/event-stream, so nothing to set.
-# MongoDB is t4a's shared one (/srv/mongo): MONGODB_URI in .env.local is mongodb://chat:...@mongo:27017/t4a.
-# On t2 it ran with host networking only so MongoDB saw the server's IP; here it uses normal networks.
+# The database is t4a's shared Postgres (/srv/postgres): DATABASE_URL in .env.local is
+# postgres://<role>:...@postgres:5432/<database>, printed by new-app-db.sh.
 services:
   ai-agent-ui:
     image: ${APP_IMAGE:-ghcr.io/time-4-action/t4a-chat-ui:latest}
@@ -22,6 +22,9 @@ services:
     mem_limit: 1g
     networks:
       - edge
+      - db
+      # Only for the copy from MongoDB and the way back to the old image (docs/deployment.md).
+      # Remove it, here and below, with MONGODB_URI once Postgres has proved itself.
       - mongo
     labels:
       - traefik.enable=true
@@ -36,6 +39,8 @@ services:
 
 networks:
   edge:
+    external: true
+  db:
     external: true
   mongo:
     external: true

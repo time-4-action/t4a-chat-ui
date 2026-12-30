@@ -1,5 +1,6 @@
 import { auth0 } from "@/lib/auth";
 import { getGmailAccessToken } from "@/lib/gmail-token";
+import { contentDisposition } from "@/lib/content-disposition";
 import { isInlineImage } from "@/lib/inline-images";
 import { google } from "googleapis";
 import { NextRequest, NextResponse } from "next/server";
@@ -11,9 +12,7 @@ export async function GET(req: NextRequest) {
   const { searchParams } = req.nextUrl;
   const messageId = searchParams.get("messageId");
   const attachmentId = searchParams.get("attachmentId");
-  // Sanitize filename — strip quotes and newlines to prevent header injection
-  const rawFilename = searchParams.get("filename") ?? "attachment";
-  const filename = rawFilename.replace(/[\r\n"]/g, "").trim() || "attachment";
+  const filename = searchParams.get("filename") ?? "attachment";
 
   // Allowlist mimeType — reject anything not in the known-safe set to prevent Content-Type spoofing/XSS
   const ALLOWED_MIME_TYPES = new Set([
@@ -58,10 +57,7 @@ export async function GET(req: NextRequest) {
   const raw = res.data.data ?? "";
   const bytes = Buffer.from(raw.replace(/-/g, "+").replace(/_/g, "/"), "base64");
 
-  const isInline = isInlineImage(mimeType);
-  const disposition = isInline
-    ? `inline; filename="${filename}"`
-    : `attachment; filename="${filename}"`;
+  const disposition = contentDisposition(isInlineImage(mimeType) ? "inline" : "attachment", filename);
 
   return new NextResponse(bytes, {
     headers: {

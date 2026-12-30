@@ -6,7 +6,7 @@ Google OAuth setup, token management, and security model for the Gmail integrati
 
 ## Overview
 
-Each authenticated user can connect their own Gmail account via Google OAuth. The app stores an encrypted refresh token per user in MongoDB. On each chat request, the app exchanges the refresh token for a short-lived access token and passes it to the Gmail MCP server.
+Each authenticated user can connect their own Gmail account via Google OAuth. The app stores an encrypted refresh token per user in Postgres. On each chat request, the app exchanges the refresh token for a short-lived access token and passes it to the Gmail MCP server.
 
 ---
 
@@ -99,7 +99,7 @@ GMAIL_MCP_SERVER_URL=https://your-gmail-mcp-server.example.com/sse
 2. DELETE `/api/gmail/disconnect`
 3. App decrypts stored refresh token
 4. Revokes token at Google (`oauth2.googleapis.com/revoke`)
-5. Deletes `UserGmail` document from MongoDB
+5. Deletes the `user_gmail` row
 
 ---
 
@@ -118,7 +118,7 @@ GMAIL_MCP_SERVER_URL=https://your-gmail-mcp-server.example.com/sse
 ## Security
 
 ### Token Storage
-- Refresh tokens encrypted with **AES-256-GCM** before MongoDB storage
+- Refresh tokens encrypted with **AES-256-GCM** before they are stored
 - Random 12-byte IV per token, 16-byte auth tag stored alongside ciphertext
 - Encryption key in env var, never in code or database
 - Access tokens **never stored** — generated on-demand, used once
@@ -149,7 +149,7 @@ email           — get user's email address
 
 | File | Purpose |
 |------|---------|
-| `models/user-gmail.ts` | Mongoose schema for encrypted Gmail tokens |
+| `models/user-gmail.ts` | Queries for the encrypted Gmail tokens |
 | `lib/gmail-crypto.ts` | AES-256-GCM encrypt/decrypt |
 | `lib/gmail-token.ts` | Refresh → access token exchange |
 | `app/api/gmail/connect/route.ts` | OAuth redirect |

@@ -1,6 +1,5 @@
 import { auth0 } from "@/lib/auth";
-import { connectDB } from "@/lib/mongodb";
-import { Conversation } from "@/models/conversation";
+import { getConversation } from "@/models/conversation";
 import { NextRequest, NextResponse } from "next/server";
 import { generateDocxFromDocument, generateDocxFromMarkdown } from "@/lib/export/docx-generator";
 import { generatePptx } from "@/lib/export/pptx-generator";
@@ -99,8 +98,7 @@ export async function POST(req: NextRequest) {
       const convId: string = body.conversationId;
       if (!convId) return NextResponse.json({ error: "Missing conversationId" }, { status: 400 });
 
-      await connectDB();
-      const conv = await Conversation.findOne({ _id: convId, userId }).lean() as any;
+      const conv = await getConversation(convId, userId);
       if (!conv) return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
 
       const markdown = conversationToMarkdown(conv.messages ?? []);

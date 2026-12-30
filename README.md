@@ -52,7 +52,7 @@ The application integrates with **MetaKocka ERP** via MCP servers, enabling real
 | **AI** | [Anthropic Claude](https://anthropic.com/) via [Vercel AI SDK v6](https://sdk.vercel.ai/) |
 | **MCP Client** | [@ai-sdk/mcp](https://www.npmjs.com/package/@ai-sdk/mcp) (SSE transport) |
 | **Authentication** | [Auth0](https://auth0.com/) (@auth0/nextjs-auth0 v4) |
-| **Database** | [MongoDB](https://www.mongodb.com/) with [Mongoose](https://mongoosejs.com/) ODM |
+| **Database** | [PostgreSQL 18](https://www.postgresql.org/) with [postgres.js](https://github.com/porsager/postgres), plain SQL |
 | **UI Components** | [shadcn/ui](https://ui.shadcn.com/) (New York) + [Tailwind CSS v4](https://tailwindcss.com/) |
 | **Voice** | [Deepgram](https://deepgram.com/) (STT) + Web Speech API (TTS) |
 | **Email** | Google Gmail API via separate OAuth flow |
@@ -83,7 +83,7 @@ t4a-chat-ui/
 │       └── mcp/status/             # MCP server health check
 ├── components/                     # React UI components
 ├── lib/                            # Auth, DB, utilities, model configs
-├── models/                         # Mongoose schemas (7 collections)
+├── models/                         # Database queries (7 tables)
 ├── docs/                           # Documentation
 ├── public/                         # Static assets, PWA manifest
 ├── proxy.ts                        # Auth0 middleware (Next.js 16)
@@ -98,7 +98,7 @@ t4a-chat-ui/
 ### Prerequisites
 
 - **Node.js** 20+
-- **MongoDB** cluster (Atlas or local)
+- **PostgreSQL 18** (a local container is enough)
 - **Auth0** tenant with RBAC configured
 - **Anthropic API** key
 
@@ -125,7 +125,7 @@ Open [http://localhost:3000](http://localhost:3000) — you'll be redirected to 
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `ANTHROPIC_API_KEY` | Yes | Anthropic API key |
-| `MONGODB_URI` | Yes | MongoDB connection string |
+| `DATABASE_URL` | Yes | PostgreSQL connection string |
 | `AUTH0_SECRET` | Yes | Random 64+ char string for session encryption |
 | `AUTH0_BASE_URL` | Yes | App URL (e.g., `http://localhost:3000`) |
 | `AUTH0_ISSUER_BASE_URL` | Yes | Auth0 tenant URL |
@@ -153,7 +153,7 @@ Browser ──► Next.js App ──► Auth0 (session + RBAC)
                 ├──► Anthropic Claude (AI streaming)
                 │       └── MCP Tools (company data)
                 │
-                ├──► MongoDB (conversations, preferences, memory)
+                ├──► Postgres (conversations, preferences, memory)
                 │
                 └──► Gmail MCP (email integration)
 ```
@@ -234,13 +234,13 @@ The Dockerfile uses a 3-stage build (deps → build → runner) producing a mini
 | [MCP Tools Reference](docs/mcp-tools-reference.md) | Complete tool documentation with permissions |
 | [Gmail Integration](docs/gmail-integration.md) | Google OAuth setup, token management, security |
 | [Roles & Permissions](docs/roles-and-permissions.md) | Role definitions and permission matrix |
-| [Database](docs/database.md) | MongoDB schemas and collections |
+| [Database](docs/database.md) | Postgres tables, migrations and tests |
 | [Deployment](docs/deployment.md) | Docker, build scripts, production config |
 
 ---
 
 <div align="center">
 
-Built with [Next.js](https://nextjs.org/) · [Anthropic Claude](https://anthropic.com/) · [Vercel AI SDK](https://sdk.vercel.ai/) · [Auth0](https://auth0.com/) · [MongoDB](https://www.mongodb.com/)
+Built with [Next.js](https://nextjs.org/) · [Anthropic Claude](https://anthropic.com/) · [Vercel AI SDK](https://sdk.vercel.ai/) · [Auth0](https://auth0.com/) · [PostgreSQL](https://www.postgresql.org/)
 
 </div>

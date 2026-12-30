@@ -113,13 +113,13 @@ const userId = session.user.sub;  // Auth0 user ID, e.g. "auth0|64a3..."
 
 | Claim | Value |
 |-------|-------|
-| `sub` | Unique Auth0 user ID — used as `userId` in all MongoDB models |
+| `sub` | Unique Auth0 user ID — used as `userId` in all tables |
 | `name` | Display name |
 | `email` | Email address |
 | `picture` | Avatar URL |
 | `https://time-4-action.com/roles` | Array of role strings |
 
-All MongoDB queries are scoped to `userId: session.user.sub` — the client never sends a userId.
+All database queries are scoped to `session.user.sub` — the client never sends a userId.
 
 ---
 

@@ -1,6 +1,10 @@
 import { auth0 } from "@/lib/auth";
-import { connectDB } from "@/lib/mongodb";
-import { Conversation } from "@/models/conversation";
+import {
+  deleteConversation,
+  getConversation,
+  getConversationAsAdmin,
+  renameConversation,
+} from "@/models/conversation";
 import { hasAdminAll } from "@/lib/permissions";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -12,11 +16,9 @@ export async function GET(
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await params;
-  await connectDB();
-  const filter = hasAdminAll(session)
-    ? { _id: id }
-    : { _id: id, userId: session.user.sub };
-  const conversation = await Conversation.findOne(filter).lean();
+  const conversation = hasAdminAll(session)
+    ? await getConversationAsAdmin(id)
+    : await getConversation(id, session.user.sub);
 
   if (!conversation) return NextResponse.json({ error: "Not found" }, { status: 404 });
   return NextResponse.json(conversation);
@@ -32,12 +34,7 @@ export async function PATCH(
   const { id } = await params;
   const { title } = await req.json();
 
-  await connectDB();
-  const conversation = await Conversation.findOneAndUpdate(
-    { _id: id, userId: session.user.sub },
-    { title, updatedAt: new Date() },
-    { new: true }
-  );
+  const conversation = await renameConversation(id, session.user.sub, title);
 
   if (!conversation) return NextResponse.json({ error: "Not found" }, { status: 404 });
   return NextResponse.json(conversation);
@@ -51,7 +48,6 @@ export async function DELETE(
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await params;
-  await connectDB();
-  await Conversation.findOneAndDelete({ _id: id, userId: session.user.sub });
+  await deleteConversation(id, session.user.sub);
   return NextResponse.json({ success: true });
 }

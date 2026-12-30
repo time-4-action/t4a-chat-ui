@@ -1,6 +1,5 @@
 import { auth0 } from "@/lib/auth";
-import { connectDB } from "@/lib/mongodb";
-import { UserTone } from "@/models/user-tone";
+import { createTone, listTones } from "@/models/user-tone";
 import { generateText } from "ai";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { NextRequest, NextResponse } from "next/server";
@@ -11,11 +10,7 @@ export async function GET() {
   const session = await auth0.getSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  await connectDB();
-  const tones = await UserTone.find({ userId: session.user.sub })
-    .sort({ createdAt: -1 })
-    .lean();
-  return NextResponse.json(tones);
+  return NextResponse.json(await listTones(session.user.sub));
 }
 
 export async function POST(req: NextRequest) {
@@ -25,7 +20,6 @@ export async function POST(req: NextRequest) {
   const { name, description, tags, examples, customPrompt } = await req.json();
   if (!name?.trim()) return NextResponse.json({ error: "Name is required" }, { status: 400 });
 
-  await connectDB();
 
   let characteristics = "";
   let generatedPrompt = "";
@@ -69,8 +63,7 @@ Return ONLY the JSON object — no markdown, no extra text.`,
     .filter(Boolean)
     .join("\n\n");
 
-  const tone = await UserTone.create({
-    userId: session.user.sub,
+  const tone = await createTone(session.user.sub, {
     name: name.trim(),
     description: description?.trim() ?? "",
     tags: tags ?? [],
@@ -78,9 +71,6 @@ Return ONLY the JSON object — no markdown, no extra text.`,
     customPrompt: customPrompt?.trim() ?? "",
     characteristics,
     generatedPrompt: finalPrompt,
-    isActive: false,
-    createdAt: new Date(),
-    updatedAt: new Date(),
   });
 
   return NextResponse.json(tone, { status: 201 });

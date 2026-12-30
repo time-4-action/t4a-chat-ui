@@ -1,6 +1,5 @@
 import { auth0 } from "@/lib/auth";
-import { connectDB } from "@/lib/mongodb";
-import { UserTone } from "@/models/user-tone";
+import { deleteTone, setToneActive, updateTone } from "@/models/user-tone";
 import { generateText } from "ai";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { NextRequest, NextResponse } from "next/server";
@@ -15,8 +14,7 @@ export async function DELETE(
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await params;
-  await connectDB();
-  await UserTone.findOneAndDelete({ _id: id, userId: session.user.sub });
+  await deleteTone(id, session.user.sub);
   return NextResponse.json({ ok: true });
 }
 
@@ -30,22 +28,10 @@ export async function PATCH(
   const { id } = await params;
   const body = await req.json();
 
-  await connectDB();
 
   // ── Toggle active state ──────────────────────────────────────────────────
   if ("isActive" in body && Object.keys(body).length === 1) {
-    if (body.isActive) {
-      await UserTone.updateMany(
-        { userId: session.user.sub },
-        { $set: { isActive: false } }
-      );
-    }
-    const updated = await UserTone.findOneAndUpdate(
-      { _id: id, userId: session.user.sub },
-      { $set: { isActive: !!body.isActive, updatedAt: new Date() } },
-      { new: true }
-    );
-    return NextResponse.json(updated);
+    return NextResponse.json(await setToneActive(id, session.user.sub, !!body.isActive));
   }
 
   // ── Full update (edit) ───────────────────────────────────────────────────
@@ -91,22 +77,15 @@ Return ONLY the JSON object — no markdown, no extra text.`,
 
   const finalPrompt = [generatedPrompt, customPrompt?.trim()].filter(Boolean).join("\n\n");
 
-  const updated = await UserTone.findOneAndUpdate(
-    { _id: id, userId: session.user.sub },
-    {
-      $set: {
-        name: name.trim(),
-        description: description?.trim() ?? "",
-        tags: tags ?? [],
-        examples: examples?.trim() ?? "",
-        customPrompt: customPrompt?.trim() ?? "",
-        characteristics,
-        generatedPrompt: finalPrompt,
-        updatedAt: new Date(),
-      },
-    },
-    { new: true }
-  );
+  const updated = await updateTone(id, session.user.sub, {
+    name: name.trim(),
+    description: description?.trim() ?? "",
+    tags: tags ?? [],
+    examples: examples?.trim() ?? "",
+    customPrompt: customPrompt?.trim() ?? "",
+    characteristics,
+    generatedPrompt: finalPrompt,
+  });
 
   return NextResponse.json(updated);
 }

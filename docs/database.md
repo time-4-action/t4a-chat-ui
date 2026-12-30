@@ -1,187 +1,115 @@
 # Database
 
-MongoDB collections, Mongoose schemas, and data model documentation.
+PostgreSQL 18, with plain SQL through the [`postgres`](https://github.com/porsager/postgres) package. No ORM.
+
+`postgres` is pinned to 4.4.0. Never go back to 3.4: after a lost connection it gave wrong rows back.
+`tests/large.test.ts` and `tests/outage.test.ts` show whether an upgrade is safe.
 
 ---
 
-## Connection
+## Connection and migrations
 
-```typescript
-// lib/mongodb.ts
-import mongoose from "mongoose";
+`lib/db.ts` holds one pool per process (10 connections, UTC) from `DATABASE_URL`. When Postgres does not answer, a
+request fails in seconds: 5 s for a new connection, 10 s for a statement, and a connection that stays silent for 15 s
+is dropped. Migrations and the copy script get 10 minutes.
 
-let cached = (global as any).mongoose || { conn: null, promise: null };
+The schema is the `MIGRATIONS` list in the same file. `instrumentation.ts` applies what is missing when the
+server starts, in one transaction and under an advisory lock, so two processes may start together. A failed
+migration stops the server. To change the schema, append an entry; never edit one that has shipped.
 
-export async function connectDB() {
-  if (cached.conn) return cached.conn;
-  cached.promise ??= mongoose.connect(process.env.MONGODB_URI!);
-  cached.conn = await cached.promise;
-  return cached.conn;
-}
+---
+
+## Tables
+
+| Table | Queries in | Purpose |
+|-------|------------|---------|
+| `conversations` | `models/conversation.ts` | Chat history per user |
+| `user_usage` | `models/user-usage.ts` | Token usage and cost per user and model |
+| `user_limits` | `models/user-limit.ts` | Spending limit per user |
+| `user_preferences` | `models/user-preference.ts` | Communication preferences |
+| `user_memories` | `models/user-memory.ts` | Persistent AI memory |
+| `user_tones` | `models/user-tone.ts` | Custom writing tone profiles |
+| `user_gmail` | `models/user-gmail.ts` | Encrypted Gmail tokens |
+| `counted_steps` | `models/user-usage.ts` | Ids of model steps already counted, kept for a day (cleaned every hour) |
+| `data_move` | `lib/db.ts` | The last copy from MongoDB, when the app first started here, and when it last ran |
+
+`user_id` is always the Auth0 user `sub`. Ids are 24 hex characters: those from MongoDB were kept, and new
+ones (`newId()`) look the same.
+
+**t4a-admin reads `conversations`, `user_usage` and `user_limits` directly, and writes `user_limits`.**
+Changing these three means changing t4a-admin too; `tests/data.test.ts` fails when their columns change.
+
+### conversations
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `id` | text | Primary key, the id in `/chat/<id>` |
+| `user_id` | text | Indexed with `updated_at desc` for the sidebar |
+| `title` | text | "New Chat", then the first 60 characters of the first message |
+| `messages` | jsonb | See below |
+| `model` | text | Last used model id |
+| `total_cost_usd` | double precision | Accumulated cost |
+| `created_at`, `updated_at` | timestamptz | |
+
+Each message: `_id`, `role` (`user` or `assistant`), `content` (the text), `files` (`mediaType`, `filename`,
+`url`: a data URL for images, empty for others), `parts` (the full UI message, with tool results) and
+`createdAt`. Messages from before `parts` existed lack it. jsonb does not keep the order of object keys.
+
+### user_usage
+
+Primary key (`user_id`, `model_id`). `conversation_count` (int), `input_tokens`, `output_tokens`,
+`cache_read_tokens`, `cache_creation_tokens` (bigint) and `total_cost_usd` only ever grow; deleting a
+conversation does not lower them.
+
+### user_limits
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `user_id` | text | Primary key |
+| `limit_usd` | double precision | The cap, set in t4a-admin |
+| `period` | text | `daily`, `weekly` (from Sunday), `monthly` or `total` |
+| `current_spend_usd` | double precision | Spent in the current window |
+| `period_start` | timestamptz | Start of the current window |
+| `updated_at` | timestamptz | |
+
+Before each message `checkLimit()` starts a new window when the period has passed, then refuses the message
+when the spend has reached the cap. After each step of the reply `recordUsage()` adds its cost to `user_usage`
+and `user_limits` in one statement.
+
+### user_preferences, user_memories, user_tones, user_gmail
+
+See the migration in `lib/db.ts`. One row per user, except `user_tones` (many, at most one with `is_active`).
+`personal_info` and `communication_style` are jsonb with fixed fields. `user_gmail` holds the refresh token
+AES-256-GCM encrypted by `lib/gmail-crypto.ts`, with its `iv` and `auth_tag`; never log these.
+
+---
+
+## Rules for queries
+
+- Every query on a user's data has `user_id = <session.user.sub>` in it. The id comes from the server-side
+  session, never from the client. The one exception is `getConversationAsAdmin()`, for `admin:all`.
+- Values go in as query parameters, never into the SQL text.
+- Counters are added to in the database (`x = x + $1`) and messages appended with `||`, in one statement, so
+  replies that finish at the same time are all counted.
+- A reply is paid for, so the chat route saves it with `retryWrite()`: about 30 seconds of new attempts while
+  Postgres does not answer, then one line in the log. The connection can also break after the write was stored,
+  so such a write carries an id and does nothing the second time.
+- Prefer one statement (with `WITH`) to `begin()` for such a write: it is stored whole or not at all.
+- The server decides the type of a parameter. Cast one that the query doesn't type, such as
+  `${date}::timestamptz` in a select list, and use only `timestamptz` columns.
+- Text from users, models and tools goes through `text()`, `cleanText()` or `cleanJson()`: Postgres refuses
+  the NUL character, and jsonb also refuses half of an emoji.
+
+---
+
+## Tests
+
+`npm test` runs against real databases. Start them once:
+
+```bash
+docker run -d --name t4a-chat-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55461:5432 postgres:18-alpine
+docker run -d --name t4a-chat-test-mongo -p 127.0.0.1:57461:27017 mongo:4.4   # only for tests/copy.test.ts
 ```
 
-The connection is cached via `global` to prevent duplicate connections during Next.js dev mode hot reloads.
-
----
-
-## Collections
-
-| Collection | Model | Purpose |
-|------------|-------|---------|
-| `conversations` | Conversation | Chat history per user |
-| `userpreferences` | UserPreference | Communication preferences |
-| `usermemories` | UserMemory | Persistent AI memory |
-| `usertones` | UserTone | Custom writing tone profiles |
-| `userusages` | UserUsage | Token usage & cost tracking |
-| `usergmails` | UserGmail | Encrypted Gmail tokens |
-| `userlimits` | UserLimit | Usage limit configurations |
-
-All collections are created automatically on first use.
-
----
-
-## Schemas
-
-### Conversation
-
-Stores chat history per user. Each conversation contains an array of messages.
-
-| Field | Type | Notes |
-|-------|------|-------|
-| `userId` | String | Auth0 user sub, **indexed** |
-| `title` | String | Default: "New Chat" |
-| `messages` | Array | Embedded message documents |
-| `messages[].role` | String | `"user"` or `"assistant"` |
-| `messages[].content` | String | Message text |
-| `messages[].createdAt` | Date | Auto-set |
-| `messages[].files` | Array | Optional file attachments |
-| `messages[].files[].mediaType` | String | MIME type |
-| `messages[].files[].filename` | String | Original filename |
-| `messages[].files[].url` | String | Data URL (images only) |
-| `model` | String | Last used model ID |
-| `totalCostUsd` | Number | Accumulated cost in USD |
-| `createdAt` | Date | Auto-managed |
-| `updatedAt` | Date | Auto-managed |
-
----
-
-### UserPreference
-
-Stores per-user communication preferences.
-
-| Field | Type | Notes |
-|-------|------|-------|
-| `userId` | String | **Unique**, indexed |
-| `personalInfo.name` | String | Display name |
-| `personalInfo.jobTitle` | String | Job title |
-| `personalInfo.company` | String | Company name |
-| `personalInfo.roleDescription` | String | Role description |
-| `communicationStyle.tone` | String | Default tone |
-| `communicationStyle.formality` | String | Formality level |
-| `communicationStyle.signatureStyle` | String | HTML email signature |
-| `emailTemplates` | String | Custom email templates |
-| `customInstructions` | String | Free-form AI instructions |
-
----
-
-### UserMemory
-
-Persistent AI memory, updated automatically after each chat turn via Claude Haiku.
-
-| Field | Type | Notes |
-|-------|------|-------|
-| `userId` | String | **Unique**, indexed |
-| `workContext` | String | Role, projects, tools |
-| `personalContext` | String | Location, hobbies, interests |
-| `topOfMind` | String | Current focus areas |
-| `recentActivity` | String | Recent tasks and work |
-
----
-
-### UserTone
-
-Custom writing tone profiles created by users.
-
-| Field | Type | Notes |
-|-------|------|-------|
-| `userId` | String | Indexed |
-| `name` | String | Tone display name |
-| `description` | String | Tone description |
-| `tags` | String[] | Style tags |
-| `examples` | String | Example writing samples |
-| `customPrompt` | String | User-written prompt |
-| `characteristics` | String | Style characteristics |
-| `generatedPrompt` | String | AI-generated system prompt |
-| `isActive` | Boolean | Currently selected tone |
-
----
-
-### UserUsage
-
-Tracks cumulative token usage and cost per user per model.
-
-| Field | Type | Notes |
-|-------|------|-------|
-| `userId` | String | Composite unique with `modelId` |
-| `modelId` | String | Claude model identifier |
-| `conversationCount` | Number | Total conversations |
-| `inputTokens` | Number | Cumulative input tokens |
-| `outputTokens` | Number | Cumulative output tokens |
-| `cacheReadTokens` | Number | Prompt cache reads |
-| `cacheCreationTokens` | Number | Prompt cache writes |
-| `totalCostUsd` | Number | Permanent cost accumulator |
-
----
-
-### UserGmail
-
-Encrypted Gmail OAuth tokens.
-
-| Field | Type | Notes |
-|-------|------|-------|
-| `userId` | String | **Unique** |
-| `encryptedRefreshToken` | String | AES-256-GCM encrypted |
-| `email` | String | Google account email |
-| `createdAt` | Date | Connection timestamp |
-| `lastUsed` | Date | Last access timestamp |
-
----
-
-### UserLimit
-
-Configurable usage limits per user.
-
-| Field | Type | Notes |
-|-------|------|-------|
-| `userId` | String | **Unique** |
-| `dailyLimit` | Number | USD per day |
-| `weeklyLimit` | Number | USD per week |
-| `monthlyLimit` | Number | USD per month |
-| `totalLimit` | Number | USD total |
-| `period` | String | `"daily"`, `"weekly"`, `"monthly"`, or `"total"` |
-
----
-
-## Data Isolation
-
-All MongoDB queries are scoped to the authenticated user:
-
-```typescript
-const session = await auth0.getSession();
-const userId = session.user.sub;
-
-// Every query includes userId filter
-const conversations = await Conversation.find({ userId });
-```
-
-The `userId` is **always** derived from the server-side Auth0 session (`session.user.sub`), never from client input.
-
----
-
-## Reset All Data
-
-To clear all application data, drop these collections:
-
-```
-conversations, userpreferences, usermemories, usertones, userusages, usergmails, userlimits
-```
+Other servers: `TEST_DATABASE_URL` and `TEST_MONGODB_URL`. Every test file creates its own database and drops it.
+Models, Google and Auth0 are fakes, and any other network call fails the test.

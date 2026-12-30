@@ -1,12 +1,20 @@
 import { auth0 } from "@/lib/auth";
-import { connectDB } from "@/lib/mongodb";
-import { Conversation } from "@/models/conversation";
+import { getConversation, getConversationAsAdmin } from "@/models/conversation";
 import { redirect, notFound } from "next/navigation";
 import ChatWindow from "@/components/chat-window";
 import { UIMessage } from "ai";
 import { DEFAULT_MODEL, ModelId } from "@/lib/models";
 import { hasAdminAll } from "@/lib/permissions";
 import type { Metadata } from "next";
+import { cache } from "react";
+
+// The user's own conversation, or anyone's for an admin. Cached per request:
+// the title and the page both need it.
+const loadConversation = cache(async (id: string) => {
+  const session = await auth0.getSession();
+  if (!session) return null;
+  return hasAdminAll(session) ? getConversationAsAdmin(id) : getConversation(id, session.user.sub);
+});
 
 export async function generateMetadata({
   params,
@@ -14,9 +22,7 @@ export async function generateMetadata({
   params: Promise<{ id: string }>;
 }): Promise<Metadata> {
   const { id } = await params;
-  await connectDB();
-  const conversation = await Conversation.findById(id).select("title").lean();
-  const title = (conversation as any)?.title ?? "New Chat";
+  const title = (await loadConversation(id))?.title ?? "New Chat";
   return { title: `Time 4 Action Chat - ${title}` };
 }
 
@@ -29,24 +35,15 @@ export default async function ConversationPage({
   const session = await auth0.getSession();
   if (!session) redirect("/auth/login");
 
-  await connectDB();
-  const filter = hasAdminAll(session)
-    ? { _id: id }
-    : { _id: id, userId: session.user.sub };
-  const conversation = await Conversation.findOne(filter);
+  const conv = await loadConversation(id);
+  if (!conv) notFound();
 
-  if (!conversation) notFound();
-
-  // Use .toObject() to get a plain JS object — `conversation.model` conflicts
-  // with Mongoose's internal Model reference and can't be serialized to client.
-  const conv = conversation.toObject();
-
-  const initialMessages: UIMessage[] = conv.messages.map((m: any) => ({
-    id: m._id.toString(),
-    role: m.role as "user" | "assistant",
+  const initialMessages: UIMessage[] = conv.messages.map((m) => ({
+    id: m._id,
+    role: m.role,
     // Use stored parts (full tool results) when available; fall back to text-only for old messages
     parts: m.parts ?? [
-      ...(m.files ?? []).map((f: any) => ({
+      ...(m.files ?? []).map((f) => ({
         type: "file" as const,
         mediaType: f.mediaType,
         filename: f.filename,

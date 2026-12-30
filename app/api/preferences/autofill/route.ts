@@ -1,7 +1,6 @@
 import { auth0 } from "@/lib/auth";
-import { connectDB } from "@/lib/mongodb";
-import { UserMemory } from "@/models/user-memory";
-import { UserPreference } from "@/models/user-preference";
+import { getMemory } from "@/models/user-memory";
+import { getPreferences } from "@/models/user-preference";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { generateText } from "ai";
 import { NextRequest, NextResponse } from "next/server";
@@ -15,10 +14,9 @@ export async function POST(req: NextRequest) {
   interface Extra { instructions?: string; linkedin?: string; phone?: string; website?: string; location?: string; tagline?: string; }
   const { section, extra = {} } = await req.json() as { section: "profile" | "communication" | "email" | "signature"; extra?: Extra };
 
-  await connectDB();
   const [memory, prefs] = await Promise.all([
-    UserMemory.findOne({ userId: session.user.sub }),
-    UserPreference.findOne({ userId: session.user.sub }),
+    getMemory(session.user.sub),
+    getPreferences(session.user.sub),
   ]);
 
   const memoryContext = [
