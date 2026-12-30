@@ -152,6 +152,20 @@ describe("the login check", () => {
     expect(await open("/auth/login")).toMatchObject({ next: true });
   });
 
+  it.each([
+    ["is lost", () => { throw new Error("no answer"); }],
+    ["is a 502", () => new Response("", { status: 502 })],
+  ])("asks a second time when the first answer %s", async (_what, first) => {
+    vi.stubEnv("AUTH0_DOMAIN", "login.example.com");
+    answer(() => (asked.length === 1 ? first() : Response.json({ active: true })));
+    loginWith("ai");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await open("/settings")).toMatchObject({ status: 200, next: true });
+    expect(asked).toHaveLength(2);
+    expect(log).not.toHaveBeenCalled();
+    log.mockRestore();
+  });
+
   // Last: after a failed question the check waits 10 seconds before it asks again.
   it("answers 503 when the login service does not", async () => {
     vi.stubEnv("AUTH0_DOMAIN", "login.example.com");
@@ -160,7 +174,7 @@ describe("the login check", () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     expect(await open("/settings")).toMatchObject({ status: 503 });
     expect(await open("/api/usage")).toMatchObject({ status: 503 });
-    expect(asked).toHaveLength(1);
+    expect(asked).toHaveLength(2); // both for the first page, none for the second
     expect(log).toHaveBeenCalledWith("[login-check]", "the login service answered 502");
     log.mockRestore();
   });

@@ -5,9 +5,10 @@
  *
  * Works in proxy.ts (Node) and in middleware.ts (Edge): only web standards, no node: modules.
  *
- * Asks at most once a minute per login. While the login service doesn't answer, the last answer counts for 10 minutes
- * and it is asked again every 10 seconds, so an outage doesn't slow every page down. Who has no recent answer then gets
- * an error page (503), never a redirect: sending them to a login that doesn't work would go round in circles.
+ * Asks at most once a minute per login, and a second time at once when that fails: a single lost answer is no outage.
+ * While the login service doesn't answer, the last answer counts for 10 minutes and it is asked again every 10 seconds,
+ * so an outage doesn't slow every page down. Who has no recent answer then gets an error page (503), never a redirect:
+ * sending them to a login that doesn't work would go round in circles.
  *
  * With Auth0 in AUTH0_DOMAIN, or nothing, it does nothing, so it can go live before the switch.
  */
@@ -60,14 +61,24 @@ export async function loginStillTrue(idToken: string | undefined): Promise<Answe
   return now === "unknown" ? old : now;
 }
 
+/** One request. Throws when nothing comes back in time, or when the service has a problem of its own (5xx). */
+async function request(host: string, idToken: string, ms: number): Promise<Response> {
+  const res = await fetch(`https://${host}/api/auth/session-check`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ client_id: process.env.AUTH0_CLIENT_ID, client_secret: process.env.AUTH0_CLIENT_SECRET, id_token: idToken }),
+    cache: "no-store",
+    signal: AbortSignal.timeout(ms),
+  });
+  if (res.status >= 500) throw new Error(`the login service answered ${res.status}`);
+  return res;
+}
+
 async function ask(host: string, idToken: string, key: string): Promise<Answer> {
   try {
-    const res = await fetch(`https://${host}/api/auth/session-check`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ client_id: process.env.AUTH0_CLIENT_ID, client_secret: process.env.AUTH0_CLIENT_SECRET, id_token: idToken }),
-      cache: "no-store",
-      signal: AbortSignal.timeout(3000),
+    const res = await request(host, idToken, 2000).catch(async () => {
+      await new Promise(go => setTimeout(go, 250));
+      return request(host, idToken, 1500);
     });
     if (res.status === 401) throw new Error("the login service refuses this app: AUTH0_CLIENT_ID or AUTH0_CLIENT_SECRET is wrong. Nobody gets in until that is fixed");
     if (!res.ok) throw new Error(`the login service answered ${res.status}`);
