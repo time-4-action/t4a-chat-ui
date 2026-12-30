@@ -400,6 +400,7 @@ export default function ChatWindow({
   const ensureConversation = useCallback(async () => {
     if (conversationIdRef.current !== "new") return;
     const res = await fetch("/api/conversations", { method: "POST" });
+    if (!res.ok) return; // The question itself gets the same answer and shows it.
     const conv = await res.json();
     conversationIdRef.current = conv._id;
     window.history.replaceState(null, "", `/chat/${conv._id}`);
@@ -427,7 +428,8 @@ export default function ChatWindow({
         return;
       }
       if (parsed?.error) {
-        setChatError({ type: parsed.error, message: parsed.message, retryAfter: parsed.retryAfter });
+        // Answers without a message, such as { error: "Log in again." }, are the text themselves.
+        setChatError({ type: parsed.message ? parsed.error : "api_error", message: parsed.message ?? parsed.error, retryAfter: parsed.retryAfter });
         return;
       }
     } catch { /* not JSON */ }
