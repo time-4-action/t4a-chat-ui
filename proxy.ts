@@ -70,13 +70,8 @@ export async function proxy(request: NextRequest) {
 
 export const config = {
   matcher: [
-    /*
-     * Match all request paths except for the ones starting with:
-     * - _next/static (static files)
-     * - _next/image (image optimization files)
-     * - favicon.ico, sitemap.xml, robots.txt, the images in public/
-     * - healthz (deploy health check)
-     */
-    "/((?!_next/static|_next/image|favicon.ico|sitemap.xml|robots.txt|healthz|[^/]+\\.(?:svg|png|ico)$).*)",
+    // Everything except Next's static files, the health check and the files in public/, each by its exact path: an ending
+    // like .png says nothing about a page or an /api path. A new file in public/ goes into this list, or it needs a login.
+    "/((?!_next/static/|_next/image$|healthz$|robots\\.txt$|sitemap\\.xml$|favicon\\.ico$|manifest\\.json$|logo\\.png$|logo\\.svg$|file\\.svg$|globe\\.svg$|next\\.svg$|vercel\\.svg$|window\\.svg$).*)",
   ],
 };

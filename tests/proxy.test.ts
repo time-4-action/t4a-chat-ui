@@ -63,8 +63,18 @@ describe("the ai role", () => {
     }
   });
 
-  it("is not needed for the files in public/ and the health check", () => {
-    for (const path of ["/healthz", ...readdirSync("public").filter((f) => !f.endsWith(".json")).map((f) => `/${f}`)]) expect(matches(path), path).toBe(false);
+  it("is asked for whatever a path ends in", async () => {
+    for (const path of ["/chat/x.png", "/chat/x.svg", "/chat/favicon.ico", "/chat/logo.png", "/api/conversations/x.png", "/api/files/x.ico", "/api/x.svg", "/x.png", "/logo.png/x", "/healthz/x", "/healthzx", "/_next/image/x", "/_next/staticx"]) {
+      expect(matches(path), path).toBe(true);
+      loginWith("export");
+      expect(await open(path), path).toMatchObject({ status: 307, to: "/unauthorized" });
+    }
+  });
+
+  it("is not needed for the files in public/, Next's own files and the health check", () => {
+    const files = readdirSync("public", { recursive: true, encoding: "utf8" }).map((f) => `/${f}`);
+    expect(files).toContain("/logo.png");
+    for (const path of ["/healthz", "/_next/static/chunks/a.js", "/_next/image?url=%2Flogo.png&w=64&q=75", ...files]) expect(matches(path), path).toBe(false);
   });
 });
 
